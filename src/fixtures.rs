@@ -33,7 +33,7 @@ pub fn installed(id: &str) -> Installed {
 
 /// A loaded app with four installed extensions, helpers, and a small library.
 pub fn app() -> App {
-    let installed = ["cyan-dl", "flacdownloader", "odesli", "odskyler"].map(installed).into();
+    let installed = ["hermes", "apollo", "odesli", "nereus"].map(installed).into();
     let mut app = App::default();
     app.paths = Paths { root: PathBuf::from("C:/Users/you/AppData/Local/Flacora") };
     app.loaded = true;
@@ -58,10 +58,10 @@ fn history() -> Vec<Entry> {
         date: crate::jobs::now().saturating_sub(ago),
     };
     vec![
-        entry("Golden", "HUNTR/X", "KPop Demon Hunters", "Tidal", "Rhythmax", "FLAC 24-bit / 48 kHz", 600),
-        entry("Golden", "HUNTR/X", "KPop Demon Hunters", "Amazon Music", "DoubleDouble", "FLAC", 7_200),
-        entry("Golden", "HUNTR/X", "KPop Demon Hunters", "Qobuz", "FlacDownloader", "FLAC CD", 90_000),
-        entry("Golden", "HUNTR/X", "KPop Demon Hunters", "Deezer", "FlacDownloader", "FLAC", 3_000_000),
+        entry("Golden", "HUNTR/X", "KPop Demon Hunters", "Tidal", "Nereus", "FLAC 24-bit / 48 kHz", 600),
+        entry("Golden", "HUNTR/X", "KPop Demon Hunters", "Amazon Music", "Zeus", "FLAC", 7_200),
+        entry("Golden", "HUNTR/X", "KPop Demon Hunters", "Qobuz", "Apollo", "FLAC CD", 90_000),
+        entry("Golden", "HUNTR/X", "KPop Demon Hunters", "Deezer", "Apollo", "FLAC", 3_000_000),
     ]
 }
 
@@ -74,7 +74,7 @@ pub fn job(app: &mut App, extension: &str, url: &str, status: Status) -> u64 {
         id,
         url: url.into(),
         lookup_file: None,
-        service: services::detect(&host),
+        service: app.detect_service(&host),
         picks: extension.manifest.options.iter().map(|o| o.default_index()).collect(),
         extension,
         output: app.settings.output.clone(),
@@ -119,6 +119,20 @@ pub fn home(s: &mut App) {
     *s = app();
 }
 
+pub fn required_extension_updates(s: &mut App) {
+    home(s);
+    s.installed = ["apollo", "odesli", "betterlyrics", "spotify-web"].map(installed).into();
+    for extension in &mut s.installed {
+        extension.manifest.package_format = 0;
+    }
+    s.url = TextEdit::new("https://tidal.com/track/441821360");
+}
+
+pub fn required_extension_updates_list(s: &mut App) {
+    required_extension_updates(s);
+    s.page = Page::Extensions;
+}
+
 pub fn downloads_batch_input(s: &mut App) {
     home(s);
     s.url = TextEdit::new("https://open.spotify.com/track/1CPZ5BxNNd0n0nF4Orb9JS https://open.spotify.com/track/3CPFHaVEHkkH26hAEPgMMp");
@@ -127,28 +141,28 @@ pub fn downloads_batch_input(s: &mut App) {
 
 pub fn queue(s: &mut App) {
     *s = app();
-    let running = job(s, "odskyler", "https://tidal.com/track/441821360", Status::Running);
+    let running = job(s, "nereus", "https://tidal.com/track/441821360", Status::Running);
     describe(s, running, "Golden", "HUNTR/X", "KPop Demon Hunters", "FLAC 24-bit / 48 kHz");
     if let Some(job) = s.jobs.iter_mut().find(|j| j.id == running) {
         job.stage = Some("Downloading audio".into());
         job.progress = Some(0.62);
     }
-    job(s, "cyan-dl", "https://music.amazon.com/tracks/B0FD256Q8F", Status::Queued);
-    // A Spotify link Odesli found on Tidal, waiting for FlacDownloader.
-    let resolved = job(s, "flacdownloader", "https://listen.tidal.com/track/532554866", Status::Queued);
+    job(s, "hermes", "https://music.amazon.com/tracks/B0FD256Q8F", Status::Queued);
+    // A Spotify link Odesli found on Tidal, waiting for Apollo.
+    let resolved = job(s, "apollo", "https://listen.tidal.com/track/532554866", Status::Queued);
     describe(s, resolved, "Golden", "HUNTR/X, EJAE, AUDREY NUNA, REI AMI", "", "");
     if let Some(job) = s.jobs.iter_mut().find(|j| j.id == resolved) {
         job.quality = None;
         job.album = None;
         job.resolved = Some(("Odesli".into(), services::detect("open.spotify.com")));
     }
-    let done = job(s, "flacdownloader", "https://open.qobuz.com/track/341032040", Status::Done);
+    let done = job(s, "apollo", "https://open.qobuz.com/track/341032040", Status::Done);
     describe(s, done, "Golden", "HUNTR/X", "KPop Demon Hunters", "FLAC CD");
     if let Some(job) = s.jobs.iter_mut().find(|j| j.id == done) {
         job.saved = vec!["C:\\Users\\you\\Music\\Flacora\\HUNTR_X - Golden.flac".into()];
         job.log = vec!["Tags written with cover art".into(), "Saved C:\\Users\\you\\Music\\Flacora\\HUNTR_X - Golden.flac (25579798 bytes)".into()];
     }
-    let failed = job(s, "flacdownloader", "https://www.deezer.com/track/1", Status::Failed("FLAC is not available for this track".into()));
+    let failed = job(s, "apollo", "https://www.deezer.com/track/1", Status::Failed("FLAC is not available for this track".into()));
     if let Some(job) = s.jobs.iter_mut().find(|j| j.id == failed) {
         job.log = vec!["Deezer track: Unknown".into(), "Error: FLAC is not available for this track".into()];
         job.show_log = true;
@@ -422,22 +436,22 @@ pub fn lookup_queue(s: &mut App) {
     job.saved.push(job.lookup_file.as_ref().unwrap().with_extension("lrc").to_string_lossy().into_owned());
 }
 
-/// Installed extensions across all categories, including Lucida's live services.
+/// Installed extensions across all categories, including Athena's live services.
 pub fn extensions_page(s: &mut App) {
     *s = app();
     s.page = Page::Extensions;
-    s.installed.extend(["lucida", "monochrome", "squigly", "betterlyrics", "lrclib", "lyricsplus", "musixmatch", "musicbrainz"].map(installed));
+    s.installed.extend(["athena", "poseidon", "squigly", "betterlyrics", "lrclib", "lyricsplus", "musixmatch", "musicbrainz"].map(installed));
     let legacy_status = r#"@flacora {"event":"services","services":["Qobuz","Amazon Music","Yandex Music"]}"#;
     let Some(crate::protocol::Event::Services(services)) = crate::protocol::parse(legacy_status) else {
         unreachable!("valid status fixture");
     };
-    s.extension_status.insert("lucida".into(), ExtensionStatus::Services(services));
+    s.extension_status.insert("athena".into(), ExtensionStatus::Services(services));
 }
 
 /// Newer versions are fixture data; the public Gist is never modified.
 pub fn extension_updates_available(s: &mut App) {
     extensions_page(s);
-    let versions = crate::extension_updates::parse(br#"{"schema_version":1,"extensions":{"cyan-dl":{"version":"1.0.3"},"flacdownloader":{"version":"1.1.0"},"odskyler":{"version":"1.0.2"}}}"#).unwrap();
+    let versions = crate::extension_updates::parse(br#"{"schema_version":1,"extensions":{"hermes":{"version":"1.0.3"},"apollo":{"version":"1.1.0"},"nereus":{"version":"1.0.2"}}}"#).unwrap();
     s.apply(crate::app::Msg::ExtensionVersionsChecked(Ok(versions)));
 }
 
@@ -485,16 +499,29 @@ pub fn extensions_installing(s: &mut App) {
 pub fn extension_badges(s: &mut App) {
     *s = app();
     s.page = Page::Extensions;
-    s.installed = ["betterlyrics", "flacdownloader", "monochrome", "musicbrainz", "odesli"].map(installed).into();
+    s.installed = [
+        "betterlyrics", "lrc-red", "lrclib", "lyricsplus", "musixmatch",
+        "apollo", "poseidon", "musicbrainz", "spotify-web", "odesli",
+    ].map(installed).into();
+}
+
+pub fn extension_lyrics(s: &mut App) {
+    extension_badges(s);
+    s.extension_filter = Some(extensions::Kind::Lyrics);
+}
+
+pub fn extension_metadata_badges(s: &mut App) {
+    extension_badges(s);
+    s.extension_filter = Some(extensions::Kind::Metadata);
 }
 
 pub fn extension_status(s: &mut App) {
     *s = app();
     s.page = Page::Extensions;
-    s.installed = ["cyan-dl", "lucida", "odesli", "musicbrainz", "betterlyrics", "musixmatch"].map(installed).into();
+    s.installed = ["hermes", "athena", "odesli", "musicbrainz", "betterlyrics", "musixmatch"].map(installed).into();
     s.extension_status.extend([
-        ("cyan-dl".into(), ExtensionStatus::Online),
-        ("lucida".into(), ExtensionStatus::Services(Vec::new())),
+        ("hermes".into(), ExtensionStatus::Online),
+        ("athena".into(), ExtensionStatus::Services(Vec::new())),
         ("odesli".into(), ExtensionStatus::Unknown("The status endpoint returned HTTP 403.".into())),
         ("musicbrainz".into(), ExtensionStatus::Online),
         ("betterlyrics".into(), ExtensionStatus::Degraded),
@@ -502,11 +529,28 @@ pub fn extension_status(s: &mut App) {
     ]);
 }
 
+pub fn extension_offline_order(s: &mut App) {
+    *s = app();
+    s.page = Page::Extensions;
+    s.installed = ["apollo", "athena", "poseidon", "zeus", "odesli"].map(installed).into();
+    s.extension_status.extend([
+        ("apollo".into(), ExtensionStatus::Offline("The status endpoint returned HTTP 502.".into())),
+        ("athena".into(), ExtensionStatus::Services(Vec::new())),
+        ("poseidon".into(), ExtensionStatus::Online),
+        ("zeus".into(), ExtensionStatus::Services(vec!["Tidal".into()])),
+    ]);
+}
+
+pub fn extension_offline_details(s: &mut App) {
+    extension_offline_order(s);
+    s.extension_status_details = Some("apollo".into());
+}
+
 pub fn extension_options(s: &mut App) {
     *s = app();
     s.page = Page::Extensions;
-    s.installed = ["cyan-dl", "doubledouble", "odskyler", "odesli"].map(installed).into();
-    s.extension_settings = Some("odskyler".into());
+    s.installed = ["hermes", "zeus", "nereus", "odesli"].map(installed).into();
+    s.extension_settings = Some("nereus".into());
     s.url = TextEdit::new("https://tidal.com/track/441821360");
 }
 
@@ -520,13 +564,19 @@ pub fn cover_art_size(s: &mut App) {
 pub fn settings(s: &mut App) {
     *s = app();
     s.page = Page::Settings;
-    s.installed.extend(["lucida", "doubledouble", "squigly"].map(installed));
+    s.installed.extend(["athena", "zeus", "squigly"].map(installed));
 }
 
 pub fn settings_default_dropdown(s: &mut App) {
     settings(s);
-    s.settings.preferred.insert("tidal".into(), "odskyler".into());
-    s.default_picker_open = Some("tidal");
+    s.settings.preferred.insert("tidal".into(), "nereus".into());
+    s.settings_picker_open = Some("tidal");
+}
+
+pub fn settings_live_defaults(s: &mut App) {
+    settings(s);
+    s.extension_status.insert("athena".into(), ExtensionStatus::Services(vec!["Tidal".into()]));
+    s.settings_picker_open = Some("tidal");
 }
 
 pub fn settings_customized(s: &mut App) {
@@ -539,8 +589,8 @@ pub fn settings_customized(s: &mut App) {
     s.settings.theme_preset = ThemePreset::Stone;
     s.settings.max_concurrent_jobs = 3;
     s.settings.preferred.extend([
-        ("qobuz".into(), "doubledouble".into()),
-        ("tidal".into(), "flacdownloader".into()),
+        ("qobuz".into(), "zeus".into()),
+        ("tidal".into(), "apollo".into()),
         (crate::app::RESOLVER_KEY.into(), "odesli".into()),
     ]);
 }
@@ -566,6 +616,14 @@ pub fn settings_update_available(s: &mut App) {
 pub fn output_settings(s: &mut App) {
     settings(s);
     s.settings.layout = crate::output::Layout { filename: crate::output::Filename::TitleArtist, folders: crate::output::Folders::ArtistAlbum };
+}
+
+pub fn numbered_output_settings(s: &mut App) {
+    settings(s);
+    s.settings.layout = crate::output::Layout {
+        filename: crate::output::Filename::NumberedArtistTitle,
+        folders: crate::output::Folders::TrackArtistAlbum,
+    };
 }
 
 pub fn auto_tag_available_settings(s: &mut App) {
@@ -653,13 +711,13 @@ pub fn dropping(s: &mut App) {
 
 pub fn imported(s: &mut App) {
     extensions_page(s);
-    let extension = installed("doubledouble");
+    let extension = installed("zeus");
     let manifest = &extension.manifest;
     let message = format!("Installed {} {} from {}-{}-windows-x64.fext",
         manifest.name, manifest.version, manifest.id, manifest.version);
     s.installed.push(extension);
     s.installed.sort_by_key(|i| i.manifest.name.to_lowercase());
-    s.extension_status.insert("doubledouble".into(), ExtensionStatus::Services(vec!["Amazon Music".into()]));
+    s.extension_status.insert("zeus".into(), ExtensionStatus::Services(vec!["Amazon Music".into()]));
     s.success(message);
 }
 

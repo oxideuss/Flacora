@@ -5,7 +5,7 @@ use crate::extensions::ExtOption;
 use crate::services::Service;
 use crate::astryx::SegmentedControl;
 use rune::{El, SurfaceFit, Tx, el};
-pub use crate::astryx::{page, page_header, page_header_with_subtitle, section, card, badge, badge_with_icon, segmented, filter_group, filter_button, error_banner, scroll_bar_style, page_scroll, status_badge, cover, icon_button, clear_input_button, danger_icon_button, button};
+pub use crate::astryx::{page, page_title, page_header_with_subtitle, section, card, badge, badge_with_icon, segmented, filter_group, filter_button, error_banner, scroll_bar_style, page_scroll, status_badge, cover, icon_button, clear_input_button, danger_icon_button, button};
 // Flacora's empty pages fill the space left under their header.
 pub use crate::astryx::empty_page as empty_state;
 
@@ -44,8 +44,19 @@ pub fn service_chip(k: &Kit, service: Option<&Service>, fallback: &str) -> El {
 }
 
 pub fn provider_logo(s: &App, service: &Service, size: f32) -> Option<El> {
-    let image = s.provider_logos.get(service.key).filter(|image| image.error().is_none())?;
-    Some(el().key(format!("provider-icon-{}", service.key)).size(size, size).pixels_fit(image.pixels(), SurfaceFit::Fit))
+    logo(s, service.key, size)
+}
+
+pub fn metadata_logo(s: &App, id: &str, size: f32) -> Option<El> {
+    if !crate::extensions::METADATA_LOGOS.iter().any(|(key, _)| *key == id) {
+        return None;
+    }
+    logo(s, id, size)
+}
+
+fn logo(s: &App, id: &str, size: f32) -> Option<El> {
+    let image = s.provider_logos.get(id).filter(|image| image.error().is_none())?;
+    Some(el().key(format!("provider-icon-{id}")).size(size, size).pixels_fit(image.pixels(), SurfaceFit::Fit))
 }
 
 /// "Just Now", "5 min ago", "3 h ago", "2 d ago", else a date.

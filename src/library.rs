@@ -456,7 +456,7 @@ mod tests {
             artist: "HUNTR/X".into(),
             album: "OST".into(),
             service: "Tidal".into(),
-            extension: "Rhythmax".into(),
+            extension: "Nereus".into(),
             quality: "FLAC 24-bit".into(),
             url: "https://tidal.com/track/1".into(),
             files: vec!["C:/Music/Song.flac".into()],

@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "flacora"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2024"
 license = "MIT"
 description = "Flacora: Download tracks in true FLAC from Tidal, Qobuz, Amazon Music & Deezer — no account required."

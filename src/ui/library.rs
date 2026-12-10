@@ -56,22 +56,7 @@ pub fn page(s: &App, k: &'static Kit) -> El {
         actions.push(widgets::button(k, "clear-history", "Clear", Some(&icons::TRASH_2), ButtonVariant::Danger, |s: &mut App| s.clear_history()));
     }
     let entries = s.filtered_history();
-    let count = s.history.len();
-    let filtering = !s.search.text.trim().is_empty()
-        || s.active_library_service().is_some()
-        || s.active_library_status_filter() != LibraryStatusFilter::All;
-    let subtitle = if !s.loaded {
-        "Loading your download history…".to_string()
-    } else if count == 0 {
-        "Your finished downloads appear here.".to_string()
-    } else if filtering {
-        format!("{} of {count} Download{}", entries.len(), if count == 1 { "" } else { "s" })
-    } else if count == 1 {
-        "1 Download".to_string()
-    } else {
-        format!("{count} Downloads")
-    };
-    let head = widgets::page_header(k, "Library", &subtitle, actions);
+    let head = widgets::page_title(k, "Library", actions);
     let body = if !s.loaded {
         row()
             .key("library-loading")

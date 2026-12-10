@@ -3,8 +3,9 @@
     "id": "amazon-web",
     "name": "Amazon Music Web",
     "version": "1.0.3",
+    "package_format": 3,
     "kind": "metadata",
-    "description": "music.amazon.com",
+    "description": "amazon-web.example",
     "services": [
       "Amazon Music"
     ],
@@ -59,8 +60,9 @@
     "id": "betterlyrics",
     "name": "Better Lyrics",
     "version": "1.0.1",
+    "package_format": 3,
     "kind": "lyrics",
-    "description": "betterlyrics.org",
+    "description": "betterlyrics.example",
     "services": [
       "Better Lyrics"
     ],
@@ -74,13 +76,18 @@
     },
     "args": [
       "{file}"
-    ]
+    ],
+    "status_url": "https://status.betterlyrics.example/health",
+    "status_response": {
+      "type": "health"
+    }
   },
   {
-    "id": "cyan-dl",
-    "name": "Cyan",
+    "id": "hermes",
+    "name": "Hermes",
     "version": "1.0.2",
-    "description": "cyan-dl.pages.dev",
+    "package_format": 3,
+    "description": "hermes.example",
     "services": [
       "Amazon Music"
     ],
@@ -88,11 +95,11 @@
       "music.amazon.com"
     ],
     "executable": {
-      "windows-x64": "cyan-dl.exe",
-      "linux-x64": "cyan-dl",
-      "linux-arm64": "cyan-dl",
-      "macos-arm64": "cyan-dl",
-      "macos-x64": "cyan-dl"
+      "windows-x64": "hermes.exe",
+      "linux-x64": "hermes",
+      "linux-arm64": "hermes",
+      "macos-arm64": "hermes",
+      "macos-x64": "hermes"
     },
     "args": [
       "{url}",
@@ -122,14 +129,16 @@
     ],
     "requires": [
       "ffmpeg"
-    ]
+    ],
+    "status_url": "https://status.hermes.example/health"
   },
   {
     "id": "deezer-web",
     "name": "Deezer Web",
     "version": "1.0.3",
+    "package_format": 3,
     "kind": "metadata",
-    "description": "deezer.com",
+    "description": "deezer-web.example",
     "services": [
       "Deezer"
     ],
@@ -175,13 +184,15 @@
           "{value}"
         ]
       }
-    ]
+    ],
+    "status_url": "https://status.deezer-web.example/health"
   },
   {
-    "id": "doubledouble",
-    "name": "DoubleDouble",
+    "id": "zeus",
+    "name": "Zeus",
     "version": "1.0.2",
-    "description": "doubledouble.top",
+    "package_format": 3,
+    "description": "zeus.example",
     "services": [
       "Amazon Music",
       "Qobuz",
@@ -195,11 +206,11 @@
       "deezer.com"
     ],
     "executable": {
-      "windows-x64": "doubledouble.exe",
-      "linux-x64": "doubledouble",
-      "linux-arm64": "doubledouble",
-      "macos-arm64": "doubledouble",
-      "macos-x64": "doubledouble"
+      "windows-x64": "zeus.exe",
+      "linux-x64": "zeus",
+      "linux-arm64": "zeus",
+      "macos-arm64": "zeus",
+      "macos-x64": "zeus"
     },
     "args": [
       "{url}",
@@ -231,16 +242,17 @@
       "--status"
     ],
     "env": {
-      "DOUBLEDOUBLE_HOME": "{data}"
+      "ZEUS_HOME": "{data}"
     },
     "browser": true,
     "requires": []
   },
   {
-    "id": "flacdownloader",
-    "name": "FlacDownloader",
+    "id": "apollo",
+    "name": "Apollo",
     "version": "1.0.2",
-    "description": "flacdownloader.com",
+    "package_format": 3,
+    "description": "apollo.example",
     "services": [
       "Qobuz",
       "Tidal",
@@ -253,11 +265,11 @@
       "deezer.com"
     ],
     "executable": {
-      "windows-x64": "flacdownloader.exe",
-      "linux-x64": "flacdownloader",
-      "linux-arm64": "flacdownloader",
-      "macos-arm64": "flacdownloader",
-      "macos-x64": "flacdownloader"
+      "windows-x64": "apollo.exe",
+      "linux-x64": "apollo",
+      "linux-arm64": "apollo",
+      "macos-arm64": "apollo",
+      "macos-x64": "apollo"
     },
     "args": [
       "{url}",
@@ -265,19 +277,21 @@
       "{output}"
     ],
     "env": {
-      "FLACDOWNLOADER_HOME": "{data}"
+      "APOLLO_HOME": "{data}"
     },
     "browser": true,
-    "requires": []
+    "requires": [],
+    "status_url": "https://status.apollo.example/health"
   },
   {
     "id": "lrc-red",
-    "name": "lrc.red",
+    "name": "LRC Red",
     "version": "1.0.1",
+    "package_format": 3,
     "kind": "lyrics",
-    "description": "lrc.red",
+    "description": "lrc-red.example",
     "services": [
-      "lrc.red"
+      "LRC Red"
     ],
     "executable": {
       "windows-x64": "lrc-red.exe",
@@ -289,14 +303,16 @@
     },
     "args": [
       "{file}"
-    ]
+    ],
+    "status_url": "https://status.lrc-red.example/health"
   },
   {
     "id": "lrclib",
     "name": "LRCLIB",
     "version": "1.0.1",
+    "package_format": 3,
     "kind": "lyrics",
-    "description": "lrclib.net",
+    "description": "lrclib.example",
     "services": [
       "LRCLIB"
     ],
@@ -331,13 +347,15 @@
           "{value}"
         ]
       }
-    ]
+    ],
+    "status_url": "https://status.lrclib.example/health"
   },
   {
-    "id": "lucida",
-    "name": "Lucida",
+    "id": "athena",
+    "name": "Athena",
     "version": "1.0.3",
-    "description": "lucida.to",
+    "package_format": 3,
+    "description": "athena.example",
     "services": [
       "Amazon Music",
       "Qobuz",
@@ -351,11 +369,11 @@
       "deezer.com"
     ],
     "executable": {
-      "windows-x64": "lucida.exe",
-      "linux-x64": "lucida",
-      "linux-arm64": "lucida",
-      "macos-arm64": "lucida",
-      "macos-x64": "lucida"
+      "windows-x64": "athena.exe",
+      "linux-x64": "athena",
+      "linux-arm64": "athena",
+      "macos-arm64": "athena",
+      "macos-x64": "athena"
     },
     "args": [
       "{url}",
@@ -366,7 +384,7 @@
       "--status"
     ],
     "env": {
-      "LUCIDA_HOME": "{data}"
+      "ATHENA_HOME": "{data}"
     },
     "browser": true,
     "requires": []
@@ -375,8 +393,9 @@
     "id": "lyricsplus",
     "name": "LyricsPlus",
     "version": "1.0.1",
+    "package_format": 3,
     "kind": "lyrics",
-    "description": "lyricsplus.binimum.org",
+    "description": "lyricsplus.example",
     "services": [
       "LyricsPlus"
     ],
@@ -411,41 +430,48 @@
           "{value}"
         ]
       }
-    ]
+    ],
+    "status_url": "https://status.lyricsplus.example/health",
+    "status_response": {
+      "type": "health"
+    }
   },
   {
-    "id": "monochrome",
-    "name": "Monochrome",
+    "id": "poseidon",
+    "name": "Poseidon",
     "version": "1.0.2",
+    "package_format": 3,
     "kind": "downloader",
-    "description": "monochrome.st",
+    "description": "poseidon.example",
     "services": [
       "Tidal"
     ],
     "hosts": [
-      "monochrome.st"
+      "audio-source.example"
     ],
     "executable": {
-      "windows-x64": "monochrome.exe",
-      "windows-arm64": "monochrome.exe",
-      "linux-x64": "monochrome",
-      "linux-arm64": "monochrome",
-      "macos-arm64": "monochrome",
-      "macos-x64": "monochrome"
+      "windows-x64": "poseidon.exe",
+      "windows-arm64": "poseidon.exe",
+      "linux-x64": "poseidon",
+      "linux-arm64": "poseidon",
+      "macos-arm64": "poseidon",
+      "macos-x64": "poseidon"
     },
     "args": [
       "{url}",
       "--output",
       "{output}"
     ],
-    "browser": true
+    "browser": true,
+    "status_url": "https://status.poseidon.example/health"
   },
   {
     "id": "musicbrainz",
     "name": "MusicBrainz",
     "version": "1.0.1",
+    "package_format": 3,
     "kind": "metadata",
-    "description": "musicbrainz.org",
+    "description": "musicbrainz.example",
     "services": [
       "MusicBrainz"
     ],
@@ -459,14 +485,20 @@
     },
     "args": [
       "{file}"
-    ]
+    ],
+    "status_url": "https://status.musicbrainz.example/health",
+    "status_response": {
+      "type": "nonempty_array",
+      "field": "items"
+    }
   },
   {
     "id": "musixmatch",
     "name": "Musixmatch",
     "version": "1.0.1",
+    "package_format": 3,
     "kind": "lyrics",
-    "description": "musixmatch.com",
+    "description": "musixmatch.example",
     "services": [
       "Musixmatch"
     ],
@@ -510,8 +542,9 @@
     "id": "odesli",
     "name": "Odesli",
     "version": "1.0.2",
+    "package_format": 3,
     "kind": "resolver",
-    "description": "odesli.co",
+    "description": "odesli.example",
     "services": [
       "Spotify",
       "Apple Music",
@@ -537,9 +570,9 @@
       "deezer.com",
       "deezer.page.link",
       "music.amazon.com",
-      "song.link",
-      "odesli.co",
-      "album.link"
+      "resolver.example",
+      "resolver-alias.example",
+      "album-resolver.example"
     ],
     "executable": {
       "windows-x64": "odesli.exe",
@@ -551,13 +584,15 @@
     "args": [
       "{url}"
     ],
-    "requires": []
+    "requires": [],
+    "status_url": "https://status.odesli.example/health"
   },
   {
-    "id": "odskyler",
-    "name": "Rhythmax",
+    "id": "nereus",
+    "name": "Nereus",
     "version": "1.0.2",
-    "description": "tidal.odskyler.com",
+    "package_format": 3,
+    "description": "nereus.example",
     "services": [
       "Tidal"
     ],
@@ -565,11 +600,11 @@
       "tidal.com"
     ],
     "executable": {
-      "windows-x64": "odskyler.exe",
-      "linux-x64": "odskyler",
-      "linux-arm64": "odskyler",
-      "macos-arm64": "odskyler",
-      "macos-x64": "odskyler"
+      "windows-x64": "nereus.exe",
+      "linux-x64": "nereus",
+      "linux-arm64": "nereus",
+      "macos-arm64": "nereus",
+      "macos-x64": "nereus"
     },
     "args": [
       "{url}",
@@ -618,14 +653,16 @@
     ],
     "requires": [
       "ffmpeg"
-    ]
+    ],
+    "status_url": "https://status.nereus.example/health"
   },
   {
     "id": "qobuz-web",
     "name": "Qobuz Web",
     "version": "1.0.3",
+    "package_format": 3,
     "kind": "metadata",
-    "description": "qobuz.com",
+    "description": "qobuz-web.example",
     "services": [
       "Qobuz"
     ],
@@ -667,14 +704,16 @@
           "{value}"
         ]
       }
-    ]
+    ],
+    "status_url": "https://status.qobuz-web.example/health"
   },
   {
     "id": "spotify-web",
     "name": "Spotify Web",
     "version": "1.0.3",
+    "package_format": 3,
     "kind": "metadata",
-    "description": "open.spotify.com",
+    "description": "spotify-web.example",
     "services": [
       "Spotify"
     ],
@@ -723,14 +762,16 @@
           "{value}"
         ]
       }
-    ]
+    ],
+    "status_url": "https://status.spotify-web.example/health"
   },
   {
     "id": "squigly",
     "name": "Squigly",
     "version": "1.0.1",
+    "package_format": 3,
     "kind": "resolver",
-    "description": "squigly.link",
+    "description": "squigly.example",
     "services": [
       "Spotify",
       "Apple Music",
@@ -752,7 +793,7 @@
       "deezer.page.link",
       "music.amazon.com",
       "bandcamp.com",
-      "squigly.link"
+      "short-link.example"
     ],
     "executable": {
       "windows-x64": "squigly.exe",
@@ -764,14 +805,16 @@
     "args": [
       "{url}"
     ],
-    "requires": []
+    "requires": [],
+    "status_url": "https://status.squigly.example/health"
   },
   {
     "id": "tidal-web",
     "name": "Tidal Web",
     "version": "1.0.3",
+    "package_format": 3,
     "kind": "metadata",
-    "description": "tidal.com",
+    "description": "tidal-web.example",
     "services": [
       "Tidal"
     ],
@@ -817,14 +860,16 @@
           "{value}"
         ]
       }
-    ]
+    ],
+    "status_url": "https://status.tidal-web.example/health"
   },
   {
     "id": "apple-web",
     "name": "Apple Music Web",
     "version": "1.0.1",
+    "package_format": 3,
     "kind": "metadata",
-    "description": "music.apple.com",
+    "description": "apple-web.example",
     "services": [
       "Apple Music"
     ],
@@ -850,8 +895,9 @@
     "id": "ytmusic-web",
     "name": "YouTube Music Web",
     "version": "1.0.1",
+    "package_format": 3,
     "kind": "metadata",
-    "description": "music.youtube.com",
+    "description": "ytmusic-web.example",
     "services": [
       "YouTube Music"
     ],

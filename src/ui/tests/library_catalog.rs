@@ -93,7 +93,7 @@ fn destructive_buttons_use_the_danger_palette() {
         (fixtures::queue, "remove-4", false),
         (fixtures::library, "clear-history", true),
         (fixtures::library, "remove-entry-0", false),
-        (fixtures::extensions_page, "remove-odesli", false),
+        (fixtures::extensions_page, "remove-hermes", false),
         (fixtures::settings, "settings-clear-history", true),
     ] {
         let rt = runtime(scene);
@@ -227,7 +227,7 @@ fn one_service_choice_routes_a_fifty_track_catalog_batch() {
     tap(&mut rt, "catalog-use");
     assert!(rt.find("batch-service-manual").is_some());
     assert!(rt.state.batch_service().is_none());
-    rt.state.settings.preferred.insert("tidal".into(), "odskyler".into());
+    rt.state.settings.preferred.insert("tidal".into(), "nereus".into());
     tap(&mut rt, "batch-service-tidal");
     tap(&mut rt, "download");
     assert_eq!(rt.state.jobs.len(), 50);
@@ -251,7 +251,7 @@ fn one_service_choice_routes_a_fifty_track_catalog_batch() {
     assert_eq!(fallback.status, Status::Choosing);
     assert_eq!(fallback.choices.len(), 1);
     assert_eq!(fallback.choices[0].service.key, "amazon");
-    assert!(queued.iter().all(|job| job.status == Status::Queued && job.extension.manifest.id == "odskyler"
+    assert!(queued.iter().all(|job| job.status == Status::Queued && job.extension.manifest.id == "nereus"
         && job.service.is_some_and(|service| service.key == "tidal")));
     rt.invalidate();
     rt.frame(1.0 / 60.0);
@@ -512,10 +512,10 @@ fn fresh_downloads_hides_composer_and_extension_cards_omit_the_catalog_badge() {
     assert!(opts.find("ext-deezer-web").is_some());
     assert!(!opts.elements().iter().any(|el| el.text.as_deref() == Some("Catalog") && el.path.contains("/ext-deezer-web/")));
     assert!(opts.find("catalog-badge-deezer-web").is_none());
-    tap(&mut opts, "ext-filter-all");
+    tap(&mut opts, "ext-filter-downloaders");
     let elements = opts.elements();
-    let open_gear = elements.iter().find(|el| el.key.as_deref() == Some("configure-odskyler")).unwrap();
-    let closed_gear = elements.iter().find(|el| el.key.as_deref() == Some("configure-cyan-dl")).unwrap();
+    let open_gear = elements.iter().find(|el| el.key.as_deref() == Some("configure-nereus")).unwrap();
+    let closed_gear = elements.iter().find(|el| el.key.as_deref() == Some("configure-hermes")).unwrap();
     assert_ne!(open_gear.fill, closed_gear.fill, "expanded settings gear has an active fill");
 }
 

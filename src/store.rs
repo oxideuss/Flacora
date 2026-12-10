@@ -1,7 +1,7 @@
 //! Local data, installed extensions, settings, and background tools.
 //! Everything here blocks, so it only runs on background threads.
 
-use crate::extensions::{self, Manifest};
+use crate::extensions::{self, Manifest, StatusResponse};
 use crate::{protocol, runner::{self, JobEvent}};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::AeadInPlace};
 use reqwest::{StatusCode, blocking::{Client, RequestBuilder, Response}, header};
@@ -112,6 +112,9 @@ pub struct Installed {
 
 impl Installed {
     pub fn executable(&self) -> Option<PathBuf> {
+        if self.manifest.requires_update() {
+            return None;
+        }
         let relative = self.manifest.executable.get(extensions::platform())?;
         extensions::is_safe_relative_path(relative).then(|| self.dir.join(relative))
     }
@@ -424,8 +427,8 @@ pub enum ExtensionStatus {
     Services(Vec<String>),
 }
 
-const MUSICBRAINZ_INTERVAL: Duration = Duration::from_millis(1100);
-static MUSICBRAINZ_NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+const PROBE_INTERVAL: Duration = Duration::from_millis(1100);
+static NEXT_PROBE: Mutex<Option<Instant>> = Mutex::new(None);
 static STATUS_HTTP: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
     Client::builder().https_only(true)
         .user_agent(concat!("Flacora/", env!("CARGO_PKG_VERSION"), " (https://github.com/spotbye/Flacora)"))
@@ -435,6 +438,9 @@ static STATUS_HTTP: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| 
 });
 
 pub fn check_status(paths: &Paths, helpers: &HelperPaths, installed: &Installed) -> ExtensionStatus {
+    if installed.manifest.requires_update() {
+        return ExtensionStatus::Unknown(extensions::PACKAGE_UPDATE_REQUIRED.into());
+    }
     if installed.manifest.status.is_empty() {
         return check_endpoint(&installed.manifest);
     }
@@ -448,13 +454,14 @@ fn check_endpoint(manifest: &Manifest) -> ExtensionStatus {
     let Some(url) = extensions::status_url(manifest) else {
         return ExtensionStatus::Unknown("This extension does not declare a status endpoint.".into());
     };
-    let built_in = manifest.status_url.is_none().then_some(manifest.id.as_str());
     let Ok(http) = STATUS_HTTP.as_ref() else {
         return ExtensionStatus::Unknown("Could not start the status check.".into());
     };
     let request = http.get(url);
-    let result = if built_in == Some("musicbrainz") {
-        musicbrainz_request(request.header(header::ACCEPT, "application/json"))
+    let check = manifest.status_response.as_ref();
+    let limited = matches!(check, Some(StatusResponse::NonemptyArray { .. }));
+    let result = if limited {
+        rate_limited_probe(request.header(header::ACCEPT, "application/json"))
     } else {
         request.send()
     };
@@ -465,26 +472,26 @@ fn check_endpoint(manifest: &Manifest) -> ExtensionStatus {
         Err(_) => return ExtensionStatus::Unknown("Could not complete the status request.".into()),
     };
     let status = response.status();
-    if built_in == Some("musicbrainz") && musicbrainz_busy(status) {
-        return ExtensionStatus::Unknown(format!("MusicBrainz is busy or rate limiting requests (HTTP {}).", status.as_u16()));
+    if limited && probe_busy(status) {
+        return ExtensionStatus::Unknown(format!("The status endpoint is busy or rate limiting requests (HTTP {}).", status.as_u16()));
     }
     if !status.is_success() {
         return http_status(status);
     }
-    match built_in {
-        Some(id @ ("betterlyrics" | "lyricsplus" | "musicbrainz")) => {
+    match check {
+        Some(check) => {
             serde_json::from_reader(response.take(64 * 1024)).ok()
-                .and_then(|body| reported_health(id, &body))
+                .and_then(|body| reported_health(check, &body))
                 .unwrap_or_else(|| ExtensionStatus::Unknown("The endpoint did not return the expected result.".into()))
         }
         _ => ExtensionStatus::Online,
     }
 }
 
-fn reported_health(id: &str, body: &serde_json::Value) -> Option<ExtensionStatus> {
-    if id == "musicbrainz" {
-        return body["recordings"].as_array()?.iter().any(|recording| {
-            recording["id"].as_str().is_some_and(|id| !id.is_empty())
+fn reported_health(check: &StatusResponse, body: &serde_json::Value) -> Option<ExtensionStatus> {
+    if let StatusResponse::NonemptyArray { field } = check {
+        return body[field].as_array()?.iter().any(|item| {
+            item["id"].as_str().is_some_and(|id| !id.is_empty())
         }).then_some(ExtensionStatus::Online);
     }
     match body["status"].as_str()? {
@@ -495,39 +502,39 @@ fn reported_health(id: &str, body: &serde_json::Value) -> Option<ExtensionStatus
     }
 }
 
-fn musicbrainz_busy(status: StatusCode) -> bool {
+fn probe_busy(status: StatusCode) -> bool {
     matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE)
 }
 
-fn musicbrainz_retry_delay(retry_after: Option<&str>, now: SystemTime) -> Option<Duration> {
+fn probe_retry_delay(retry_after: Option<&str>, now: SystemTime) -> Option<Duration> {
     let delay = retry_after.and_then(|value| {
         value.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
             let at = httpdate::parse_http_date(value).ok()?;
             Some(at.duration_since(now).unwrap_or_default())
         })
     }).unwrap_or(Duration::from_secs(3));
-    (delay <= Duration::from_secs(8)).then(|| delay.max(MUSICBRAINZ_INTERVAL))
+    (delay <= Duration::from_secs(8)).then(|| delay.max(PROBE_INTERVAL))
 }
 
-fn musicbrainz_request(request: RequestBuilder) -> Result<Response, reqwest::Error> {
+fn rate_limited_probe(request: RequestBuilder) -> Result<Response, reqwest::Error> {
     let retry = request.try_clone();
-    let response = send_musicbrainz(request)?;
-    if musicbrainz_busy(response.status())
+    let response = send_probe(request)?;
+    if probe_busy(response.status())
         && let Some(retry) = retry
-        && let Some(delay) = musicbrainz_retry_delay(response.headers().get(header::RETRY_AFTER).and_then(|value| value.to_str().ok()), SystemTime::now())
+        && let Some(delay) = probe_retry_delay(response.headers().get(header::RETRY_AFTER).and_then(|value| value.to_str().ok()), SystemTime::now())
     {
         drop(response);
         thread::sleep(delay);
-        return send_musicbrainz(retry);
+        return send_probe(retry);
     }
     Ok(response)
 }
 
-fn send_musicbrainz(request: RequestBuilder) -> Result<Response, reqwest::Error> {
-    let mut next = MUSICBRAINZ_NEXT.lock().unwrap_or_else(|error| error.into_inner());
+fn send_probe(request: RequestBuilder) -> Result<Response, reqwest::Error> {
+    let mut next = NEXT_PROBE.lock().unwrap_or_else(|error| error.into_inner());
     let now = Instant::now();
     let start = next.unwrap_or(now).max(now);
-    *next = Some(start + MUSICBRAINZ_INTERVAL);
+    *next = Some(start + PROBE_INTERVAL);
     drop(next);
     thread::sleep(start - now);
     request.send()
@@ -649,6 +656,9 @@ fn install_file_locked(paths: &Paths, package: &Path, can_replace: impl Fn(&str)
     let manifest = extensions::parse_manifest(
         &fs::read_to_string(&manifest_path).map_err(|_| "This package has no extension.json".to_string())?,
     )?;
+    if manifest.requires_update() {
+        return Err(extensions::PACKAGE_UPDATE_REQUIRED.into());
+    }
     if let Some(message) = manifest.tag_writer_update() {
         return Err(message);
     }

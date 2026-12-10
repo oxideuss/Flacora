@@ -51,6 +51,34 @@ fn the_sidebar_switches_pages() {
 }
 
 #[test]
+fn page_headers_omit_descriptions() {
+    let mut rt = runtime(|s| {
+        fixtures::home(s);
+        s.history.truncate(2);
+    });
+    for (key, title, description) in [
+        ("nav-downloads", "Downloads", "Paste links from your music services. They download one after another."),
+        ("nav-catalog", "Catalog", "Browse music services and choose tracks to send to Downloads."),
+        ("nav-library", "Library", "2 Downloads"),
+        ("nav-verifier", "Verifier", "Check FLAC integrity and look for source quality clues."),
+        ("nav-settings", "Settings", "Where downloads go, how Flacora looks, and which extension handles each service."),
+    ] {
+        tap(&mut rt, key);
+        let elements = rt.elements();
+        let labels: Vec<_> = elements.iter()
+            .filter(|el| el.path.contains("/page-head/"))
+            .filter_map(|el| el.text.as_deref())
+            .collect();
+        assert_eq!(labels.first(), Some(&title));
+        assert!(!labels.contains(&description), "{labels:?}");
+        if title == "Downloads" {
+            assert!(rt.find("route").is_none());
+            assert!(rt.find("destination").is_some());
+        }
+    }
+}
+
+#[test]
 fn flac_checker_accepts_single_and_batch_picks_and_checks_the_audio() {
     let mut rt = runtime(fixtures::home);
     tap(&mut rt, "nav-verifier");
@@ -215,15 +243,19 @@ fn pages_stay_centered_and_bounded_when_the_window_resizes() {
 fn sidebar_footer_links_open_support_and_project_pages() {
     let mut rt = runtime_at(fixtures::home, (1280.0, 720.0));
     assert!(rt.find("sidebar-update").is_none());
-    let footer_y = |key| rt.presented(key).unwrap().0[1];
-    assert!(footer_y("buy-me-a-coffee") < footer_y("project-spotbye"));
-    assert!(footer_y("buy-me-a-coffee") < footer_y("project-stream-hoarder"));
-    let ([x, _, width, height], _) = rt.presented("buy-me-a-coffee").unwrap();
+    let ([x, y, width, height], _) = rt.presented("buy-me-a-coffee").unwrap();
+    let ([_, heading_y, _, heading_height], _) = rt.presented("other-projects-heading").unwrap();
+    assert!(y + height <= heading_y);
+    for key in ["project-spotbye", "project-stream-hoarder"] {
+        assert!(heading_y + heading_height <= rt.presented(key).unwrap().0[1]);
+    }
     let ([settings_x, _, settings_width, settings_height], _) = rt.presented("nav-settings").unwrap();
     assert_eq!((x, width, height), (settings_x, settings_width, settings_height));
     let status_left = |key| rt.presented(key).unwrap().0[0];
     assert_eq!(status_left("project-spotbye-status"), status_left("project-stream-hoarder-status"));
     let elements = rt.elements();
+    assert!(elements.iter().any(|el| el.key.as_deref() == Some("other-projects-heading")
+        && el.text.as_deref() == Some("Other Projects")));
     for prefix in ["/project-spotbye-status/", "/project-stream-hoarder-status/"] {
         let content: Vec<_> = elements.iter().filter(|el| el.path.contains(prefix)).map(|el| el.text.as_deref()).collect();
         assert_eq!(content, [Some("Status")]);
@@ -283,7 +315,7 @@ fn notifications_in_the_toast_region_can_be_dismissed_independently() {
     assert!(rt.find("toast-region").is_some());
     // Toasts stay clear of right-aligned card action columns.
     let ([toast_x, _, toast_w, _], _) = rt.presented("info").unwrap();
-    let ([status_x, _, _, _], _) = rt.presented("online-status-lucida").unwrap();
+    let ([status_x, _, _, _], _) = rt.presented("online-status-athena").unwrap();
     assert!(toast_x + toast_w < status_x, "toast ({}) should stay clear of card actions ({status_x})", toast_x + toast_w);
     tap(&mut rt, "info/top/close");
     assert!(rt.state.info.is_none());
@@ -392,12 +424,12 @@ fn with_two_resolvers_the_composer_lets_you_pick_one() {
 #[test]
 fn picking_an_extension_is_remembered_for_the_service() {
     let mut rt = runtime(fixtures::queue);
-    assert_eq!(rt.state.selected().unwrap().manifest.id, "flacdownloader");
-    assert!(rt.find("option-quality").is_none(), "FlacDownloader has no quality option");
+    assert_eq!(rt.state.selected().unwrap().manifest.id, "apollo");
+    assert!(rt.find("option-quality").is_none(), "Apollo has no quality option");
     tap(&mut rt, "extension-pick/segment1");
-    assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("odskyler"));
+    assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("nereus"));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("option-quality").is_some(), "Rhythmax shows its quality option");
+    assert!(rt.find("option-quality").is_some(), "Nereus shows its quality option");
 }
 
 #[test]
@@ -430,7 +462,7 @@ fn the_download_error_banner_retries_the_failed_job() {
 #[test]
 fn dropping_a_package_anywhere_installs_it_and_other_files_are_refused() {
     let mut rt = runtime(fixtures::queue);
-    let package = PathBuf::from("C:/Downloads/lucida-0.2.0-windows-x64.flacora");
+    let package = PathBuf::from("C:/Downloads/athena-0.2.0-windows-x64.flacora");
     rt.drag_files(vec![package.clone()], Some((600.0, 400.0)));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.drop_over && rt.find("drop-overlay").is_some());

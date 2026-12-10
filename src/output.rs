@@ -22,14 +22,16 @@ pub enum Filename {
     ArtistTitle,
     TitleArtist,
     Title,
+    NumberedArtistTitle,
 }
 
 impl Filename {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::ExtensionDefault,
         Self::ArtistTitle,
         Self::TitleArtist,
         Self::Title,
+        Self::NumberedArtistTitle,
     ];
 
     pub fn label(self) -> &'static str {
@@ -38,6 +40,17 @@ impl Filename {
             Self::ArtistTitle => "Artist - Title",
             Self::TitleArtist => "Title - Artist",
             Self::Title => "Title Only",
+            Self::NumberedArtistTitle => "01.Artist - Title",
+        }
+    }
+
+    pub fn stem(self, original: &str, artist: &str, title: &str, track: Option<u32>) -> String {
+        match (self, track) {
+            (Self::NumberedArtistTitle, Some(track)) => format!("{track:02}.{artist} - {title}"),
+            (Self::NumberedArtistTitle | Self::ArtistTitle, _) => format!("{artist} - {title}"),
+            (Self::ExtensionDefault, _) => original.to_owned(),
+            (Self::TitleArtist, _) => format!("{title} - {artist}"),
+            (Self::Title, _) => title.to_owned(),
         }
     }
 }
@@ -49,16 +62,23 @@ pub enum Folders {
     Single,
     Artist,
     ArtistAlbum,
+    TrackArtistAlbum,
 }
 
 impl Folders {
-    pub const ALL: [Self; 3] = [Self::Single, Self::Artist, Self::ArtistAlbum];
+    pub const ALL: [Self; 4] = [
+        Self::Single,
+        Self::Artist,
+        Self::ArtistAlbum,
+        Self::TrackArtistAlbum,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Single => "Single Folder",
             Self::Artist => "By Artist",
-            Self::ArtistAlbum => "Artist / Album",
+            Self::ArtistAlbum => "Album Artist / Album",
+            Self::TrackArtistAlbum => "Track Artist / Album",
         }
     }
 }
@@ -172,17 +192,15 @@ impl Layout {
         let album = tag("ALBUM")
             .or(names.album.as_deref())
             .unwrap_or("Unknown Album");
-        let stem = match self.filename {
-            Filename::ExtensionDefault => original.to_owned(),
-            Filename::ArtistTitle => format!("{artist} - {title}"),
-            Filename::TitleArtist => format!("{title} - {artist}"),
-            Filename::Title => title.to_owned(),
-        };
+        let track = tag("TRACKNUMBER").and_then(|value| {
+            value.split('/').next()?.trim().parse::<u32>().ok().filter(|number| *number > 0)
+        });
+        let stem = self.filename.stem(original, artist, title, track);
 
         let (folder_cap, file_cap) = match self.folders {
             Folders::Single => (160, 160),
             Folders::Artist => (110, 140),
-            Folders::ArtistAlbum => (70, 100),
+            Folders::ArtistAlbum | Folders::TrackArtistAlbum => (70, 100),
         };
         let mut directory = std::path::absolute(output)?;
         let base = directory.canonicalize()?;
@@ -198,7 +216,7 @@ impl Layout {
                 &base,
             )?;
         }
-        if self.folders == Folders::ArtistAlbum {
+        if matches!(self.folders, Folders::ArtistAlbum | Folders::TrackArtistAlbum) {
             directory = subfolder(
                 &directory,
                 &component_capped(album, "Unknown Album", folder_cap),
@@ -422,6 +440,57 @@ fn copy_file(source: &Path, target: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_tracks_use_the_flac_track_artist_and_keep_their_sidecars() {
+        let layout = Layout {
+            filename: Filename::NumberedArtistTitle,
+            folders: Folders::TrackArtistAlbum,
+        };
+        let cases = [
+            (Some("1/12"), "01."),
+            (Some("101"), "101."),
+            (Some("0"), ""),
+            (Some("unknown"), ""),
+            (None, ""),
+        ];
+        for (track, prefix) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let stage = layout.staging(root.path()).unwrap().unwrap();
+            let mut tags = metaflac::Tag::new();
+            tags.push_block(metaflac::Block::StreamInfo(metaflac::block::StreamInfo {
+                sample_rate: 44_100,
+                num_channels: 1,
+                bits_per_sample: 16,
+                md5: vec![0; 16],
+                ..Default::default()
+            }));
+            tags.set_vorbis("ARTIST", vec!["The Kid LAROI"]);
+            tags.set_vorbis("ALBUMARTIST", vec!["Various Artists"]);
+            tags.set_vorbis("ALBUM", vec!["HOT GIRL PROBLEMS"]);
+            tags.set_vorbis("TITLE", vec!["HOT GIRL PROBLEMS"]);
+            if let Some(track) = track {
+                tags.set_vorbis("TRACKNUMBER", vec![track]);
+            }
+            let mut file = fs::File::create(stage.path().join("track.flac")).unwrap();
+            tags.write_to(&mut file).unwrap();
+            drop(file);
+            fs::write(stage.path().join("track.lrc"), b"lyrics").unwrap();
+
+            let saved = layout.place(
+                stage,
+                root.path(),
+                &["track.flac".into(), "track.lrc".into()],
+                TrackNames::default(),
+            ).unwrap();
+            let folder = root.path().join("The Kid LAROI").join("HOT GIRL PROBLEMS");
+            let name = format!("{prefix}The Kid LAROI - HOT GIRL PROBLEMS");
+            assert_eq!(Path::new(&saved[0]), folder.join(format!("{name}.flac")));
+            assert_eq!(Path::new(&saved[1]), folder.join(format!("{name}.lrc")));
+            let saved_tag = metaflac::Tag::read_from_path(&saved[0]).unwrap();
+            assert_eq!(saved_tag.get_vorbis("TRACKNUMBER").and_then(|mut numbers| numbers.next()), track);
+        }
+    }
 
     #[test]
     fn organizes_downloads_and_matching_sidecars_without_overwriting() {

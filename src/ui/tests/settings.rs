@@ -36,8 +36,14 @@ fn the_tagging_switch_appears_only_when_a_compatible_extension_is_available() {
     *rt.state.installed.last_mut().unwrap() = fixtures::installed("tidal-web");
     rt.invalidate();
     rt.frame(1.0 / 60.0);
-    assert!(rt.elements().iter().any(|el| el.path.contains("/setting-auto-tag/")
-        && el.text.as_deref() == Some("Update tags and cover art on new FLACs with a matching Web extension.")));
+    let (x, y) = rt.find("setting-auto-tag-help").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    rt.frame(rt.help_delay + 0.2);
+    assert_eq!(
+        rt.help_tooltip().map(|(text, _)| text),
+        Some("Update tags and cover art on new FLACs with a matching Web extension."),
+    );
     tap(&mut rt, "auto-tag");
     assert!(rt.state.settings.auto_tag);
 
@@ -51,8 +57,10 @@ fn the_tagging_switch_appears_only_when_a_compatible_extension_is_available() {
 #[test]
 fn settings_change_file_naming_and_folder_organization() {
     let mut rt = runtime_at(fixtures::settings, (1280.0, 720.0));
-    tap(&mut rt, "filename/segment2");
-    tap(&mut rt, "folders/segment2");
+    tap(&mut rt, "filename");
+    tap(&mut rt, "option-2");
+    tap(&mut rt, "folders");
+    tap(&mut rt, "option-2");
     assert_eq!(rt.state.settings.layout, crate::output::Layout {
         filename: crate::output::Filename::TitleArtist, folders: crate::output::Folders::ArtistAlbum,
     });
@@ -63,6 +71,22 @@ fn settings_change_file_naming_and_folder_organization() {
     rt.resolve_file_dialog(Some(folder.clone())).unwrap();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.settings.output, folder);
+}
+
+#[test]
+fn settings_preview_numbered_tracks_in_track_artist_and_album_folders() {
+    let mut rt = runtime_at(fixtures::settings, crate::MIN_WINDOW_SIZE);
+    tap(&mut rt, "filename");
+    tap(&mut rt, "option-4");
+    tap(&mut rt, "folders");
+    tap(&mut rt, "option-3");
+    assert_eq!(rt.state.settings.layout, crate::output::Layout {
+        filename: crate::output::Filename::NumberedArtistTitle,
+        folders: crate::output::Folders::TrackArtistAlbum,
+    });
+    let example = rt.state.settings.output.join("HUNTR_X").join("KPop Demon Hunters").join("01.HUNTR_X - Golden.flac");
+    assert!(rt.elements().iter().any(|el| el.key.as_deref() == Some("layout-preview")
+        && el.text.as_deref() == example.to_str()));
 }
 
 #[test]
@@ -220,8 +244,31 @@ fn settings_has_a_bottom_gutter_at_the_end_of_the_list() {
     rt.wheel(760.0, 520.0, -2000.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.scroll_at_bottom("settings-list"), Some(true));
+    assert!(rt.find("setting-data").is_none());
+    assert!(rt.find("open-data").is_none());
+    assert!(rt.find("setting-cover-cache").is_some());
+    assert!(rt.find("setting-history").is_some());
     let ([_, y, _, h], _) = rt.presented("group-storage").unwrap();
     assert!((720.0 - (y + h) - 24.0).abs() < 1.0, "bottom edge was {}", y + h);
+}
+
+#[test]
+fn settings_option_help_appears_in_tooltips() {
+    let mut rt = runtime(fixtures::numbered_output_settings);
+    for (key, help) in [
+        ("setting-filename-help", "Uses the file's track number when available."),
+        ("setting-folders-help", "Group new downloads inside the selected folder."),
+        ("setting-theme-help", "Follow the system, or always use light or dark."),
+    ] {
+        assert!(rt.elements().iter().all(|el| el.text.as_deref() != Some(help)));
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        rt.frame(rt.help_delay + 0.2);
+        assert_eq!(rt.help_tooltip().map(|(text, _)| text), Some(help));
+    }
+    tap(&mut rt, "filename");
+    assert!(rt.find("filename-list").is_some());
 }
 
 #[test]
@@ -279,14 +326,48 @@ fn default_dropdown_dismisses_without_changing_the_preference() {
     tap(&mut rt, "default-tidal");
     tap(&mut rt, "default-tidal-help");
     assert!(rt.find("default-tidal-list").is_none());
-    assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("odskyler"));
+    assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("nereus"));
+}
+
+#[test]
+fn default_dropdowns_update_when_live_services_change() {
+    let mut rt = runtime_at(fixtures::settings_live_defaults, (1080.0, 1040.0));
+    let shows = |rt: &Runtime<App>, key: &str, label: &str| {
+        rt.elements().iter().any(|el| el.path.contains(&format!("/{key}/")) && el.text.as_deref() == Some(label))
+    };
+    assert!(shows(&rt, "default-tidal-list", "Athena"));
+    tap(&mut rt, "option-3");
+    assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("athena"));
+
+    for key in ["default-qobuz", "default-deezer", "default-amazon"] {
+        tap(&mut rt, key);
+        assert!(rt.find(&format!("{key}-list")).is_some());
+        assert!(!shows(&rt, &format!("{key}-list"), "Athena"));
+        tap(&mut rt, "option-0");
+    }
+
+    tap(&mut rt, "default-tidal");
+    for (check, services) in [(1, Vec::new()), (2, vec!["Tidal".into()])] {
+        rt.state.checking.insert("athena".into(), check);
+        rt.state.apply(crate::app::Msg::ExtensionStatus {
+            id: "athena".into(),
+            check,
+            status: store::ExtensionStatus::Services(services),
+        });
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert_eq!(shows(&rt, "default-tidal-list", "Athena"), check == 2);
+        let selected = if check == 1 { "Automatic" } else { "Athena" };
+        assert!(shows(&rt, "default-tidal", selected));
+        assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("athena"));
+    }
 }
 
 #[test]
 fn resets_restore_only_their_settings_group_and_hide_at_default() {
     let mut rt = runtime_at(fixtures::settings_customized, (1080.0, 1360.0));
     let defaults = store::Settings::default();
-    rt.state.settings.options.insert("odskyler/quality".into(), "high".into());
+    rt.state.settings.options.insert("nereus/quality".into(), "high".into());
     let mut expected = rt.state.settings.clone();
 
     tap(&mut rt, "reset-download-settings");
@@ -380,18 +461,19 @@ fn undo_toast_restores_cleared_history_and_finished_jobs_and_remove_requires_con
     exts.state.link = Some(crate::app::Link::new(std::sync::Arc::new(|| {})));
     exts.invalidate();
     exts.frame(0.0);
-    tap(&mut exts, "remove-cyan-dl");
-    assert_eq!(exts.state.confirm_action, Some(crate::app::ConfirmAction::RemoveExtension("cyan-dl".into())));
-    assert!(!exts.state.removing.contains("cyan-dl"), "first click arms removal without deleting");
-    tap(&mut exts, "remove-cyan-dl");
-    assert!(exts.state.removing.contains("cyan-dl"));
+    tap(&mut exts, "remove-hermes");
+    assert_eq!(exts.state.confirm_action, Some(crate::app::ConfirmAction::RemoveExtension("hermes".into())));
+    assert!(!exts.state.removing.contains("hermes"), "first click arms removal without deleting");
+    tap(&mut exts, "remove-hermes");
+    assert!(exts.state.removing.contains("hermes"));
 }
 
 #[test]
 fn settings_defaults_stay_visible_during_transient_outage_and_show_layout_preview() {
     let mut rt = runtime_at(fixtures::settings, (1080.0, 820.0));
-    rt.state.extension_status.insert("flacdownloader".into(), store::ExtensionStatus::Services(Vec::new()));
-    rt.state.extension_status.insert("lucida".into(), store::ExtensionStatus::Services(Vec::new()));
+    rt.state.extension_status.insert("apollo".into(), store::ExtensionStatus::Services(Vec::new()));
+    rt.state.extension_status.insert("athena".into(), store::ExtensionStatus::Services(Vec::new()));
+    rt.state.extension_status.insert("zeus".into(), store::ExtensionStatus::Services(Vec::new()));
     rt.invalidate();
     rt.frame(0.0);
     assert!(rt.find("setting-default-tidal").is_some(), "offline status must not hide default pickers");
@@ -399,8 +481,9 @@ fn settings_defaults_stay_visible_during_transient_outage_and_show_layout_previe
     assert!(rt.find("refresh-tools").is_some());
 
     tap(&mut rt, "default-tidal");
-    tap(&mut rt, "option-2");
-    assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("odskyler"));
+    assert!(rt.find("option-2").is_none());
+    tap(&mut rt, "option-1");
+    assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("nereus"));
 }
 
 #[test]
@@ -442,7 +525,7 @@ fn global_keyboard_shortcuts_switch_pages_and_escape_dismisses_panels() {
     send(&mut rt, Key::Escape);
     assert!(rt.state.confirm_action.is_none());
 
-    rt.state.extension_settings = Some("odskyler".into());
+    rt.state.extension_settings = Some("nereus".into());
     send(&mut rt, Key::Escape);
     assert!(rt.state.extension_settings.is_none());
 
@@ -620,13 +703,13 @@ fn custom_pickers_and_selectable_cards_expose_astryx_accessibility_and_target_si
     tap(&mut settings, "option-2");
     let tree = settings.accessibility_json();
     let tidal = find_a11y(&tree, "default-tidal").expect("Tidal dropdown");
-    assert_eq!(tidal.get("value").and_then(|v| v.as_str()), Some("Rhythmax"));
+    assert_eq!(tidal.get("value").and_then(|v| v.as_str()), Some("Nereus"));
 
     tap(&mut settings, "default-tidal");
     let tree = settings.accessibility_json();
     let list = find_a11y(&tree, "default-tidal-list").expect("Tidal dropdown list");
     let picked = find_a11y(list, "option-2").expect("selected option");
-    assert_eq!(picked.get("name").and_then(|v| v.as_str()), Some("Rhythmax"));
+    assert_eq!(picked.get("name").and_then(|v| v.as_str()), Some("Nereus"));
     assert!(picked.get("states").and_then(|v| v.as_array()).is_some_and(|s| s.iter().any(|v| v.as_str() == Some("checked"))));
 
     // Selectable track card in Catalog Feed exposes checked state and 28px scroll buttons.

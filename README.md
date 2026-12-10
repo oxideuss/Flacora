@@ -13,7 +13,10 @@
 
 ![Flacora](assets/screenshot.png)
 
-#### [Troubleshooting](TROUBLESHOOTING.md) • [Building](BUILDING.md)
+#### [Troubleshooting](docs/TROUBLESHOOTING.md)
+
+#### Contributing
+<sup>Contributions are welcome! Feel free to open an issue or submit a pull request.</sup>
 
 #### Disclaimer
 <sup>Flacora is an independent open-source project. Service names and logos identify compatible music services and belong to their respective owners. Downloads require separately installed extensions. Use Flacora only for content you have permission to download, and follow the applicable laws and service terms.</sup>

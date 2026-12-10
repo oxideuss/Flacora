@@ -9,7 +9,7 @@ use std::{
 #[test]
 fn compares_semantic_versions_without_false_updates() {
     let versions =
-        parse(br#"{"schema_version":1,"extensions":{"odskyler":{"version":"1.0.10+release"}}}"#)
+        parse(br#"{"schema_version":1,"extensions":{"nereus":{"version":"1.0.10+release"}}}"#)
             .unwrap();
     for (installed, expected) in [
         ("1.0.9", true),
@@ -17,23 +17,23 @@ fn compares_semantic_versions_without_false_updates() {
         ("1.0.11", false),
         ("invalid", false),
     ] {
-        assert_eq!(newer(&versions, "odskyler", installed).is_some(), expected);
+        assert_eq!(newer(&versions, "nereus", installed).is_some(), expected);
     }
     assert!(newer(&versions, "unknown", "1.0.0").is_none());
     let pre =
-        parse(br#"{"schema_version":1,"extensions":{"odskyler":{"version":"2.0.0-beta.2"}}}"#)
+        parse(br#"{"schema_version":1,"extensions":{"nereus":{"version":"2.0.0-beta.2"}}}"#)
             .unwrap();
-    assert!(newer(&pre, "odskyler", "2.0.0-beta.1").is_some());
-    assert!(newer(&pre, "odskyler", "2.0.0").is_none());
+    assert!(newer(&pre, "nereus", "2.0.0-beta.1").is_some());
+    assert!(newer(&pre, "nereus", "2.0.0").is_none());
 }
 
 #[test]
-fn rejects_bad_feeds_and_reads_the_complete_bundled_feed() {
+fn rejects_bad_feeds_and_reads_the_fixture_feed() {
     for bytes in [
         b"{}".as_slice(),
         b"<html>error</html>",
         br#"{"schema_version":2,"extensions":{}}"#,
-        br#"{"schema_version":1,"extensions":{"odskyler":{"version":"bad"}}}"#,
+        br#"{"schema_version":1,"extensions":{"nereus":{"version":"bad"}}}"#,
         br#"{"schema_version":1,"extensions":{"../bad":{"version":"1.0.0"}}}"#,
     ] {
         assert!(parse(bytes).is_err());
@@ -42,10 +42,10 @@ fn rejects_bad_feeds_and_reads_the_complete_bundled_feed() {
     assert_eq!(versions.len(), 26);
 
     let mixed = parse(
-        br#"{"schema_version":1,"extensions":{"odskyler":{"version":"v1.2.3"},"broken":{"version":"not-semver"}}}"#,
+        br#"{"schema_version":1,"extensions":{"nereus":{"version":"v1.2.3"},"broken":{"version":"not-semver"}}}"#,
     )
     .unwrap();
-    assert_eq!(mixed.get("odskyler"), Some(&Version::new(1, 2, 3)));
+    assert_eq!(mixed.get("nereus"), Some(&Version::new(1, 2, 3)));
     assert!(!mixed.contains_key("broken"));
 }
 
@@ -54,7 +54,7 @@ fn fetch_handles_http_errors_bad_json_and_size_limits() {
     for (status, body, success) in [
         (
             "200 OK",
-            r#"{"schema_version":1,"extensions":{"odskyler":{"version":"1.0.2"}}}"#.to_owned(),
+            r#"{"schema_version":1,"extensions":{"nereus":{"version":"1.0.2"}}}"#.to_owned(),
             true,
         ),
         ("404 Not Found", "{}".into(), false),
@@ -115,6 +115,6 @@ fn connection_timeout_is_a_failed_check() {
 fn live_gist_uses_the_production_fetcher() {
     let versions = check().expect("live Gist is readable");
     assert!(!versions.is_empty());
-    assert!(versions.contains_key("odskyler"));
+    assert!(versions.contains_key("odesli"));
     println!("Live Gist: {} extension versions", versions.len());
 }

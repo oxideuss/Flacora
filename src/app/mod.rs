@@ -162,7 +162,7 @@ pub struct App {
     pub flac_checker: crate::flac_checker::Checker,
     pub loaded: bool,
     pub settings: Settings,
-    pub default_picker_open: Option<&'static str>,
+    pub settings_picker_open: Option<&'static str>,
     pub installed: Vec<Installed>,
     pub removing: BTreeSet<String>,
     pub jobs: Vec<Job>,
@@ -183,6 +183,7 @@ pub struct App {
     pub track_inspector: Option<(u64, String)>,
     pub track_specs: BTreeMap<String, Option<library::TrackSpecs>>,
     pub extension_settings: Option<String>,
+    pub extension_status_details: Option<String>,
     pub extension_filter: Option<extensions::Kind>,
     pub(crate) settings_save: SaveState,
     pub(crate) history_save: SaveState,
@@ -197,6 +198,8 @@ pub struct App {
     pub extension_update_check: CheckState,
     pub extension_update_error: Option<String>,
     pub extension_status: BTreeMap<String, ExtensionStatus>,
+    /// Offline placement retained when a later check cannot confirm recovery.
+    offline_order: BTreeSet<String>,
     /// Extensions whose status check is running.
     pub checking: BTreeMap<String, u64>,
     pub(crate) status_queue: VecDeque<String>,
@@ -237,7 +240,7 @@ impl Default for App {
             flac_checker: crate::flac_checker::Checker::default(),
             loaded: false,
             settings: Settings::default(),
-            default_picker_open: None,
+            settings_picker_open: None,
             installed: Vec::new(),
             removing: BTreeSet::new(),
             jobs: Vec::new(),
@@ -258,6 +261,7 @@ impl Default for App {
             track_inspector: None,
             track_specs: BTreeMap::new(),
             extension_settings: None,
+            extension_status_details: None,
             extension_filter: None,
             settings_save: SaveState::Idle,
             history_save: SaveState::Idle,
@@ -271,6 +275,7 @@ impl Default for App {
             extension_update_check: CheckState::Idle,
             extension_update_error: None,
             extension_status: BTreeMap::new(),
+            offline_order: BTreeSet::new(),
             checking: BTreeMap::new(),
             status_queue: VecDeque::new(),
             status_serial: 0,
@@ -317,7 +322,8 @@ impl App {
         let cache = ImageCache::new(waker);
         self.logo = Some(cache.load(crate::LOGO));
         self.project_logos = Some(crate::ui::project_logos(&cache));
-        self.provider_logos = services::LOGOS.into_iter().map(|(service, bytes)| (service, cache.load(bytes))).collect();
+        self.provider_logos = services::LOGOS.into_iter().chain(extensions::METADATA_LOGOS)
+            .map(|(id, bytes)| (id, cache.load(bytes))).collect();
         self.image_cache = Some(cache);
     }
 
@@ -518,6 +524,13 @@ impl App {
             Msg::ExtensionStatus { id, check, status } => {
                 if self.checking.get(&id) == Some(&check) {
                     self.checking.remove(&id);
+                    if matches!(&status, ExtensionStatus::Unknown(_) | ExtensionStatus::Degraded)
+                        && self.extension_sorts_as_offline(&id)
+                    {
+                        self.offline_order.insert(id.clone());
+                    } else {
+                        self.offline_order.remove(&id);
+                    }
                     self.extension_status.insert(id, status);
                     self.pump_status_checks();
                     self.pump();
@@ -616,8 +629,27 @@ impl App {
     fn forget_status(&mut self, id: &str) {
         self.checking.remove(id);
         self.extension_status.remove(id);
+        self.offline_order.remove(id);
         self.pending_checks.remove(id);
         self.status_queue.retain(|queued| queued != id);
+        if self.extension_status_details.as_deref() == Some(id) {
+            self.extension_status_details = None;
+        }
+    }
+
+    pub fn show_settings(&mut self) {
+        let entering = self.page != Page::Settings;
+        self.page = Page::Settings;
+        self.dismiss_page_overlays();
+        if entering {
+            let ids: Vec<_> = self.installed.iter()
+                .filter(|i| i.manifest.kind == extensions::Kind::Downloader && !i.manifest.status.is_empty())
+                .map(|i| i.manifest.id.clone())
+                .collect();
+            for id in ids {
+                self.check_status(&id);
+            }
+        }
     }
 
     /// Refreshes the online status of every installed extension.
@@ -647,8 +679,11 @@ impl App {
         {
             return;
         }
-        if !self.installed.iter().any(|i| i.manifest.id == id) {
+        if !self.installed.iter().any(|i| i.manifest.id == id && !i.manifest.requires_update()) {
             return;
+        }
+        if self.extension_status_details.as_deref() == Some(id) {
+            self.extension_status_details = None;
         }
         self.status_queue.push_back(id.to_owned());
         self.pump_status_checks();
@@ -671,7 +706,7 @@ impl App {
             if self.checking.contains_key(&id) || self.removing.contains(&id) {
                 continue;
             }
-            let Some(installed) = self.installed.iter().find(|i| i.manifest.id == id).cloned() else {
+            let Some(installed) = self.installed.iter().find(|i| i.manifest.id == id && !i.manifest.requires_update()).cloned() else {
                 continue;
             };
             let needs_browser = installed.manifest.browser && !installed.manifest.status.is_empty();
@@ -705,6 +740,14 @@ impl App {
 
     pub fn status_command_running(&self, installed: &Installed) -> bool {
         !installed.manifest.status.is_empty() && self.is_checking(&installed.manifest.id)
+    }
+
+    pub fn extension_sorts_as_offline(&self, id: &str) -> bool {
+        self.offline_order.contains(id) || match self.extension_status.get(id) {
+            Some(ExtensionStatus::Offline(_)) => true,
+            Some(ExtensionStatus::Services(services)) => services.is_empty(),
+            _ => false,
+        }
     }
 
     /// The services to show for an extension: what works now when it checked, else what it declares.

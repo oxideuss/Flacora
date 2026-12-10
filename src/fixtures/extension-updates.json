@@ -2,82 +2,82 @@
   "schema_version": 1,
   "extensions": {
     "amazon-web": {
-      "version": "1.0.3"
-    },
-    "apple-web": {
-      "version": "1.0.1"
-    },
-    "betterlyrics": {
-      "version": "1.0.1"
-    },
-    "cyan-dl": {
-      "version": "1.0.2"
-    },
-    "deemixer": {
-      "version": "1.0.0"
-    },
-    "deemixweb": {
-      "version": "1.0.0"
-    },
-    "deezer-web": {
-      "version": "1.0.3"
-    },
-    "doubledouble": {
-      "version": "1.0.3"
-    },
-    "flacdownloader": {
-      "version": "1.0.3"
-    },
-    "jumo-dl": {
-      "version": "1.0.0"
-    },
-    "loudl": {
-      "version": "1.0.0"
-    },
-    "lrc-red": {
-      "version": "1.0.1"
-    },
-    "lrclib": {
-      "version": "1.0.1"
-    },
-    "lucida": {
       "version": "1.0.4"
     },
-    "lyricsplus": {
-      "version": "1.0.1"
+    "apple-web": {
+      "version": "1.0.2"
     },
-    "monochrome": {
+    "betterlyrics": {
       "version": "1.0.3"
+    },
+    "hermes": {
+      "version": "1.0.5"
+    },
+    "hades": {
+      "version": "1.0.2"
+    },
+    "ares": {
+      "version": "1.0.2"
+    },
+    "deezer-web": {
+      "version": "1.0.5"
+    },
+    "zeus": {
+      "version": "1.0.6"
+    },
+    "apollo": {
+      "version": "1.0.6"
+    },
+    "artemis": {
+      "version": "1.0.2"
+    },
+    "triton": {
+      "version": "1.0.2"
+    },
+    "lrc-red": {
+      "version": "1.0.3"
+    },
+    "lrclib": {
+      "version": "1.0.3"
+    },
+    "athena": {
+      "version": "1.0.6"
+    },
+    "lyricsplus": {
+      "version": "1.0.3"
+    },
+    "poseidon": {
+      "version": "1.0.6"
     },
     "musicbrainz": {
-      "version": "1.0.1"
+      "version": "1.0.3"
     },
     "musixmatch": {
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "odesli": {
-      "version": "1.0.2"
+      "version": "1.0.4"
     },
-    "odskyler": {
-      "version": "1.0.2"
+    "nereus": {
+      "version": "1.0.5"
     },
     "qobuz-web": {
-      "version": "1.0.3"
+      "version": "1.0.5"
     },
     "spotify-web": {
-      "version": "1.0.3"
+      "version": "1.0.5"
     },
     "squigly": {
-      "version": "1.0.1"
-    },
-    "tidal-web": {
       "version": "1.0.3"
     },
-    "ytmusic-web": {
-      "version": "1.0.1"
+    "tidal-web": {
+      "version": "1.0.5"
     },
-    "zarz": {
-      "version": "1.0.0"
+    "ytmusic-web": {
+      "version": "1.0.2"
+    },
+    "hera": {
+      "version": "1.0.2"
     }
   }
 }

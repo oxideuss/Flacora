@@ -14,7 +14,7 @@ use std::path::PathBuf;
 impl App {
     pub fn dismiss_page_overlays(&mut self) {
         self.queue_menu_open = false;
-        self.default_picker_open = None;
+        self.settings_picker_open = None;
         self.confirm_action = None;
         self.flac_checker.detail = None;
     }
@@ -27,12 +27,36 @@ impl App {
     }
 
     pub fn service(&self) -> Option<&'static Service> {
-        services::detect(&self.host()?)
+        self.detect_service(&self.host()?)
+    }
+
+    pub fn detect_service(&self, host: &str) -> Option<&'static Service> {
+        services::detect(host).or_else(|| {
+            self.installed.iter().filter(|item| item.manifest.kind == Kind::Downloader)
+                .filter_map(|item| services::by_name(&item.manifest.name)
+                    .filter(|service| service.primary_host().is_none())
+                    .map(|service| (service, &item.manifest.hosts)))
+                .find_map(|(service, hosts)| extensions::host_matches(hosts, host).then_some(service))
+        })
+    }
+
+    pub(crate) fn source_downloader(&self, service: &Service) -> Option<&Installed> {
+        if service.primary_host().is_some() {
+            return None;
+        }
+        self.installed.iter().find(|item| item.manifest.kind == Kind::Downloader
+            && item.manifest.name.eq_ignore_ascii_case(service.name))
+    }
+
+    pub(crate) fn host_for_service(&self, service: &Service) -> Option<&str> {
+        service.primary_host().or_else(|| self.source_downloader(service)
+            .and_then(|item| item.manifest.hosts.first()).map(String::as_str))
     }
 
     pub fn batch_has_downloader(&self, service: &Service) -> bool {
-        self.installed_downloaders_for(service.primary_host())
-            .iter().any(|extension| !self.removing.contains(&extension.manifest.id))
+        self.host_for_service(service).is_some_and(|host| {
+            self.installed_downloaders_for(host).iter().any(|item| !self.removing.contains(&item.manifest.id))
+        })
     }
 
     pub fn batch_service(&self) -> Option<&'static Service> {
@@ -44,8 +68,7 @@ impl App {
         self.batch_destination = service.map(|service| (self.url.text.clone(), service));
     }
 
-    /// Installed downloaders that accept links on `host`, best first, including those
-    /// currently reporting a temporary outage (used in Settings).
+    /// Installed downloaders that accept links on `host`, best first, regardless of status.
     pub fn installed_downloaders_for(&self, host: &str) -> Vec<&Installed> {
         if services::is_excluded_host(host) {
             return Vec::new();
@@ -53,9 +76,9 @@ impl App {
         let mut found: Vec<&Installed> = self
             .installed
             .iter()
-            .filter(|i| i.manifest.kind == Kind::Downloader && extensions::host_matches(&i.manifest.hosts, host))
+            .filter(|i| i.manifest.kind == Kind::Downloader && !i.manifest.requires_update() && extensions::host_matches(&i.manifest.hosts, host))
             .collect();
-        found.sort_by_key(|i| (extensions::rank(&i.manifest.id), i.manifest.name.to_lowercase()));
+        found.sort_by_key(|i| (extensions::rank(&i.manifest), i.manifest.name.to_lowercase()));
         found
     }
 
@@ -63,7 +86,7 @@ impl App {
     /// check says the link's service is down right now is left out, and globally offline downloaders
     /// sort behind healthy or unchecked ones.
     pub fn candidates_for(&self, host: &str) -> Vec<&Installed> {
-        let service = services::detect(host);
+        let service = self.detect_service(host);
         let mut found: Vec<&Installed> = self
             .installed_downloaders_for(host)
             .into_iter()
@@ -77,7 +100,7 @@ impl App {
             .collect();
         found.sort_by_key(|i| {
             let offline = matches!(self.extension_status.get(&i.manifest.id), Some(ExtensionStatus::Offline(_)));
-            (offline, extensions::rank(&i.manifest.id), i.manifest.name.to_lowercase())
+            (offline, extensions::rank(&i.manifest), i.manifest.name.to_lowercase())
         });
         found
     }
@@ -88,10 +111,10 @@ impl App {
             return Vec::new();
         }
         let mut found: Vec<&Installed> = self.installed.iter()
-            .filter(|i| i.manifest.kind == Kind::Resolver && !self.removing.contains(&i.manifest.id)
+            .filter(|i| i.manifest.kind == Kind::Resolver && !i.manifest.requires_update() && !self.removing.contains(&i.manifest.id)
                 && extensions::host_matches(&i.manifest.hosts, host))
             .collect();
-        found.sort_by_key(|i| (extensions::rank(&i.manifest.id), i.manifest.name.to_lowercase()));
+        found.sort_by_key(|i| (extensions::rank(&i.manifest), i.manifest.name.to_lowercase()));
         found
     }
 
@@ -119,14 +142,24 @@ impl App {
     }
 
     /// Key under which the preferred extension for a host is stored.
-    pub fn service_key(host: &str) -> String {
-        services::detect(host).map_or_else(|| host.to_owned(), |s| s.key.to_owned())
+    pub fn service_key(&self, host: &str) -> String {
+        self.detect_service(host).map_or_else(|| host.to_owned(), |service| {
+            self.source_downloader(service).map_or_else(|| service.key.to_owned(), |item| item.manifest.id.clone())
+        })
     }
 
     pub fn selected_for(&self, host: &str) -> Option<&Installed> {
         let candidates = self.candidates_for(host);
-        let preferred = self.settings.preferred.get(&Self::service_key(host));
+        let preferred = self.settings.preferred.get(&self.service_key(host));
         candidates.iter().find(|i| Some(&i.manifest.id) == preferred).or(candidates.first()).copied()
+    }
+
+    pub fn route_needs_update(&self, host: &str) -> bool {
+        self.installed.iter().any(|item| {
+            matches!(item.manifest.kind, Kind::Downloader | Kind::Resolver)
+                && item.manifest.requires_update()
+                && extensions::host_matches(&item.manifest.hosts, host)
+        })
     }
 
     pub fn selected(&self) -> Option<&Installed> {

@@ -158,6 +158,10 @@ fn sidebar(s: &App, k: &Kit) -> El {
                     s.show_catalog();
                     return;
                 }
+                if page == Page::Settings {
+                    s.show_settings();
+                    return;
+                }
                 s.page = page;
                 s.dismiss_page_overlays();
                 if page == Page::Library {
@@ -216,7 +220,11 @@ fn project_shortcuts(s: &App, k: &Kit) -> El {
             .child(text("Status").font(k.ty.small).color(k.c.text_muted).a11y_hidden());
         row().w_full().gap(FLACORA.spacing.small).center_y().child(website).child(status)
     });
-    col().key("project-shortcuts").role("group").label("Projects").w_full().gap(FLACORA.spacing.tight).children(links)
+    col().key("project-shortcuts").role("group").label("Other Projects").w_full().gap(FLACORA.spacing.tight)
+        .child(text("Other Projects").key("other-projects-heading").role("heading")
+            .font(k.ty.text_xsmall_medium).color(k.c.text_muted)
+            .ml(FLACORA.spacing.inline).mt(FLACORA.spacing.small))
+        .children(links)
 }
 
 fn footer_link(k: &Kit, key: String, label: String, url: &'static str) -> El {

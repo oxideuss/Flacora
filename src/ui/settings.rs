@@ -13,13 +13,13 @@ use crate::astryx::{Button, ButtonVariant, ControlSize, Divider, Dropdown, Segme
 use std::path::Path;
 
 pub fn page(s: &App, k: &Kit, dark: bool, overlays: &mut Vec<El>) -> El {
-    let head = widgets::page_header(k, "Settings", "Where downloads go, how Flacora looks, and which extension handles each service.", vec![]);
+    let head = widgets::page_title(k, "Settings", vec![]);
     let defaults = store::Settings::default();
     let downloads_changed = s.settings.output != defaults.output
         || s.settings.layout != defaults.layout
         || s.settings.auto_tag != defaults.auto_tag;
     let appearance_changed = s.settings.theme != defaults.theme || s.settings.theme_preset != defaults.theme_preset;
-    let mut downloads = vec![folder_row(s, k), filename_row(s, k), folders_row(s, k), preview_row(s, k)];
+    let mut downloads = vec![folder_row(s, k), filename_row(s, k, overlays), folders_row(s, k, overlays), preview_row(s, k)];
     if s.download_tag_writers().next().is_some() {
         downloads.push(auto_tag_row(s, k));
     }
@@ -41,7 +41,7 @@ pub fn page(s: &App, k: &Kit, dark: bool, overlays: &mut Vec<El>) -> El {
         }))
         .child(group(k, "group-queue", vec![concurrency_row(s, k)]))
         .child(section(k, "Storage", None))
-        .child(group(k, "group-storage", vec![data_row(s, k), cover_cache_row(s, k), history_row(s, k)]));
+        .child(group(k, "group-storage", vec![cover_cache_row(s, k), history_row(s, k)]));
     if downloads_changed && s.confirm_action == Some(ConfirmAction::ResetDownloadSettings) {
         overlays.push(reset_downloads_dialog(k));
     }
@@ -107,18 +107,27 @@ fn group(k: &Kit, key: &str, rows: Vec<El>) -> El {
     card(k, key, body)
 }
 
-/// A setting: title and explanation on the left, its control on the right.
-fn setting(k: &Kit, key: &str, title: &str, detail: El, control: El) -> El {
-    setting_with_title(key, setting_title(k, title), detail, control)
+fn setting(k: &Kit, key: &str, title: &str, help: impl Into<String>, control: El) -> El {
+    let label = setting_help(k, &format!("{key}-help"), title, setting_title(k, title), help);
+    setting_with_title(key, label, None, control)
 }
 
-fn setting_with_title(key: &str, title: El, detail: El, control: El) -> El {
-    let label = col().gap(FLACORA.spacing.text).child(title).child(detail);
+fn setting_with_title(key: &str, title: El, detail: Option<El>, control: El) -> El {
+    let label = col().gap(FLACORA.spacing.text).child(title).children(detail);
     setting_row(key, label, control)
 }
 
 fn setting_title(k: &Kit, title: &str) -> El {
     text(title.to_owned()).font(k.ty.ui_medium).color(k.c.text_strong)
+}
+
+fn setting_help(k: &Kit, key: &str, label: &str, content: El, help: impl Into<String>) -> El {
+    let help = help.into();
+    row().key(key.to_owned()).role("group").label(label.to_owned())
+        .self_start().gap(FLACORA.spacing.label).center_y()
+        .description(help.clone()).help(help).help_side(rune::Side::Right)
+        .child(content.a11y_hidden())
+        .child(icon(&icons::CIRCLE_INFO, FLACORA.icons.inline).color(k.c.text_muted).a11y_hidden())
 }
 
 fn setting_row(key: &str, label: El, control: El) -> El {
@@ -156,39 +165,53 @@ fn folder_row(s: &App, k: &Kit) -> El {
     let open = widgets::icon_button(k, "open-output", &icons::SQUARE_ARROW_UP_RIGHT, "Open Folder", |s: &mut App| s.open_output());
     let controls = row().gap(FLACORA.spacing.small).center_y().child(change).child(open);
     let output_text = s.settings.output.to_string_lossy().into_owned();
-    setting(
-        k,
+    setting_with_title(
         "setting-folder",
-        "Download Folder",
-        text(output_text.clone())
+        setting_title(k, "Download Folder"),
+        Some(text(output_text.clone())
             .font(k.ty.mono)
             .color(k.c.text_muted)
             .truncate()
-            .help_when_truncated(output_text),
+            .help_when_truncated(output_text)),
         controls,
     )
 }
 
-fn filename_row(s: &App, k: &Kit) -> El {
-    let labels = Filename::ALL.map(Filename::label);
-    let selected = Filename::ALL.iter().position(|value| *value == s.settings.layout.filename);
-    setting(k, "setting-filename", "File Name", muted(k, "Choose how new audio files are named."),
-        widgets::segmented(k, "filename", SegmentedControl::new(&labels, selected)
-            .label("File Name")
-            .on_pick(|s: &mut App, i: usize, _: &mut Tx| {
+fn filename_row(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let labels = Filename::ALL.map(|value| value.label().to_owned());
+    let selected = Filename::ALL.iter().position(|value| *value == s.settings.layout.filename).unwrap_or_default();
+    let detail = if s.settings.layout.filename == Filename::NumberedArtistTitle {
+        "Uses the file's track number when available."
+    } else {
+        "Choose how new audio files are named."
+    };
+    let control = Dropdown::new("filename", "File Name", &labels)
+        .selected(selected)
+        .open(s.settings_picker_open == Some("filename"))
+        .width(FLACORA.settings.layout_picker_width)
+        .build(k, overlays,
+            |s: &mut App, open| s.settings_picker_open = open.then_some("filename"),
+            |s: &mut App, i| {
                 s.set_output_layout(Layout { filename: Filename::ALL[i], ..s.settings.layout });
-            })))
+            },
+        );
+    setting(k, "setting-filename", "File Name", detail, control)
 }
 
-fn folders_row(s: &App, k: &Kit) -> El {
-    let labels = Folders::ALL.map(Folders::label);
-    let selected = Folders::ALL.iter().position(|value| *value == s.settings.layout.folders);
-    setting(k, "setting-folders", "Folder Organization", muted(k, "Group new downloads inside the selected folder."),
-        widgets::segmented(k, "folders", SegmentedControl::new(&labels, selected)
-            .label("Folder Organization")
-            .on_pick(|s: &mut App, i: usize, _: &mut Tx| {
+fn folders_row(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let labels = Folders::ALL.map(|value| value.label().to_owned());
+    let selected = Folders::ALL.iter().position(|value| *value == s.settings.layout.folders).unwrap_or_default();
+    let control = Dropdown::new("folders", "Folder Organization", &labels)
+        .selected(selected)
+        .open(s.settings_picker_open == Some("folders"))
+        .width(FLACORA.settings.layout_picker_width)
+        .build(k, overlays,
+            |s: &mut App, open| s.settings_picker_open = open.then_some("folders"),
+            |s: &mut App, i| {
                 s.set_output_layout(Layout { folders: Folders::ALL[i], ..s.settings.layout });
-            })))
+            },
+        );
+    setting(k, "setting-folders", "Folder Organization", "Group new downloads inside the selected folder.", control)
 }
 
 fn preview_row(s: &App, k: &Kit) -> El {
@@ -227,7 +250,7 @@ fn concurrency_row(s: &App, k: &Kit) -> El {
         k,
         "setting-concurrency",
         "Concurrent Downloads",
-        muted(k, "Run up to this many downloads at once. Browser-backed extensions still run one at a time."),
+        "Run up to this many downloads at once. Browser-backed extensions still run one at a time.",
         widgets::segmented(
             k,
             "concurrent-jobs",
@@ -242,20 +265,17 @@ fn auto_tag_row(s: &App, k: &Kit) -> El {
     let label = "Automatically Tag Downloads";
     let on = s.settings.auto_tag;
     setting(k, "setting-auto-tag", label,
-        muted(k, "Update tags and cover art on new FLACs with a matching Web extension."),
+        "Update tags and cover art on new FLACs with a matching Web extension.",
         crate::astryx::switch(k, "auto-tag", label, on, App::toggle_auto_tag))
 }
 
 fn layout_preview(output: &std::path::Path, layout: Layout) -> String {
-    let file = match layout.filename {
-        Filename::ExtensionDefault | Filename::ArtistTitle => "HUNTR_X - Golden.flac",
-        Filename::TitleArtist => "Golden - HUNTR_X.flac",
-        Filename::Title => "Golden.flac",
-    };
+    let stem = layout.filename.stem("HUNTR_X - Golden", "HUNTR_X", "Golden", Some(1));
+    let file = format!("{stem}.flac");
     let path = match layout.folders {
         Folders::Single => output.join(file),
         Folders::Artist => output.join("HUNTR_X").join(file),
-        Folders::ArtistAlbum => output.join("HUNTR_X").join("KPop Demon Hunters").join(file),
+        Folders::ArtistAlbum | Folders::TrackArtistAlbum => output.join("HUNTR_X").join("KPop Demon Hunters").join(file),
     };
     path.to_string_lossy().into_owned()
 }
@@ -283,7 +303,7 @@ fn theme_row(s: &App, k: &Kit) -> El {
         k,
         "setting-theme",
         "Color Mode",
-        muted(k, detail),
+        detail,
         widgets::segmented(k, "theme", SegmentedControl::new(&labels, current)
             .label("Color Mode")
             .on_pick(|s: &mut App, i: usize, _: &mut Tx| s.set_theme(Theme::ALL[i])))
@@ -295,23 +315,31 @@ fn theme_row(s: &App, k: &Kit) -> El {
 fn default_rows(s: &App, k: &Kit, overlays: &mut Vec<El>) -> Vec<El> {
     let mut rows = Vec::new();
     for service in &SERVICES[..crate::services::PRIMARY_DOWNLOAD_COUNT] {
-        let candidates = s.installed_downloaders_for(service.primary_host());
-        if candidates.len() < 2 {
+        let Some(host) = service.primary_host() else { continue };
+        if s.installed_downloaders_for(host).len() < 2 {
             continue;
         }
+        let candidates = s.candidates_for(host);
+        let help = match candidates.len() {
+            0 => format!("No extensions can currently download from {}.", service.name),
+            1 => format!("One extension can currently download from {}.", service.name),
+            count => format!("{count} extensions can currently download from {}.", service.name),
+        };
         rows.push(default_setting(
             s,
             k,
             service.key,
             service.name,
-            format!("{} extensions can download from {}.", candidates.len(), service.name),
+            help,
             candidates,
             overlays,
         ));
     }
     // The resolver to use when two or more are installed.
-    let mut resolvers: Vec<_> = s.installed.iter().filter(|i| i.manifest.kind == Kind::Resolver).collect();
-    resolvers.sort_by_key(|i| (crate::extensions::rank(&i.manifest.id), i.manifest.name.to_lowercase()));
+    let mut resolvers: Vec<_> = s.installed.iter()
+        .filter(|i| i.manifest.kind == Kind::Resolver && !i.manifest.requires_update())
+        .collect();
+    resolvers.sort_by_key(|i| (crate::extensions::rank(&i.manifest), i.manifest.name.to_lowercase()));
     if resolvers.len() > 1 {
         rows.push(default_setting(
             s,
@@ -328,7 +356,7 @@ fn default_rows(s: &App, k: &Kit, overlays: &mut Vec<El>) -> Vec<El> {
             k,
             "setting-defaults-empty",
             "One Extension per Service",
-            muted(k, "When two installed extensions can download from the same service, choose which one to use here."),
+            "When two installed extensions can download from the same service, choose which one to use here.",
             el(),
         ));
     }
@@ -353,35 +381,35 @@ fn default_setting(
         .map_or(0, |i| i + 1);
     let control = Dropdown::new(&key, title, &labels)
         .selected(current)
-        .open(s.default_picker_open == Some(pref_key))
+        .open(s.settings_picker_open == Some(pref_key))
         .width(FLACORA.settings.default_picker_width)
         .build(
             k,
             overlays,
-            move |s: &mut App, open| s.default_picker_open = open.then_some(pref_key),
+            move |s: &mut App, open| s.settings_picker_open = open.then_some(pref_key),
             move |s: &mut App, i| {
                 let chosen = i.checked_sub(1).and_then(|index| ids.get(index).cloned());
                 s.set_preferred(pref_key, chosen);
             },
         );
-    let help = help.into();
-    let label = row().key(format!("{key}-help")).role("group").label(title.to_owned())
-        .self_start().gap(FLACORA.spacing.label).center_y().description(help.clone()).help(help).help_side(rune::Side::Right)
-        .child(setting_title(k, title).a11y_hidden())
-        .child(icon(&icons::CIRCLE_INFO, FLACORA.icons.inline).color(k.c.text_muted).a11y_hidden());
-    setting_row(&format!("setting-{key}"), col().child(label), control).justify_end()
+    let label = setting_help(k, &format!("{key}-help"), title, setting_title(k, title), help);
+    setting_with_title(&format!("setting-{key}"), label, None, control).justify_end()
 }
 
 fn ffmpeg_row(s: &App, k: &Kit) -> El {
     let path = s.settings.helpers.ffmpeg_dir.as_deref();
-    let (detail, status, glyph, color) = match s.tools.as_ref().map(|t| t.ffmpeg.as_deref()) {
-        None => ("Checking…".to_string(), "Checking", &icons::CLOCK, k.c.text_muted),
-        Some(Some(version)) => (version.into(), "Ready", &icons::CIRCLE_CHECK, k.c.success.fg),
-        Some(None) if path.is_some() => (String::new(), "Unavailable", &icons::TRIANGLE_ALERT, k.c.warning.fg),
+    let (status, glyph, color, version, help) = match s.tools.as_ref().map(|t| t.ffmpeg.as_deref()) {
+        None => ("Checking", &icons::CLOCK, k.c.text_muted, None, None),
+        Some(Some(version)) => ("Ready", &icons::CIRCLE_CHECK, k.c.success.fg, Some(version), None),
+        Some(None) if path.is_some() => ("Unavailable", &icons::TRIANGLE_ALERT, k.c.warning.fg, None, None),
         Some(None) if store::CAN_DOWNLOAD_FFMPEG => (
-            "Extensions that need FFmpeg download FFmpeg and ffprobe on first use.".into(), "On Demand", &icons::DOWNLOAD, k.c.text_muted,
+            "On Demand", &icons::DOWNLOAD, k.c.text_muted, None,
+            Some("Extensions that need FFmpeg download FFmpeg and ffprobe on first use."),
         ),
-        Some(None) => ("Install FFmpeg and ffprobe and add them to PATH.".into(), "Missing", &icons::TRIANGLE_ALERT, k.c.warning.fg),
+        Some(None) => (
+            "Missing", &icons::TRIANGLE_ALERT, k.c.warning.fg, None,
+            Some("Install FFmpeg and ffprobe and add them to PATH."),
+        ),
     };
     let browse = helper_browse(k, "browse-ffmpeg", "Browse for FFmpeg", |s, tx| {
         let options = FileDialogOptions {
@@ -396,18 +424,22 @@ fn ffmpeg_row(s: &App, k: &Kit) -> El {
         });
     });
     let title = helper_title(k, "FFmpeg", status, glyph, color);
-    setting_with_title("setting-ffmpeg", title, helper_detail(k, path, detail), browse)
+    let title = match help {
+        Some(help) => setting_help(k, "setting-ffmpeg-help", &format!("FFmpeg, {status}"), title, help),
+        None => title,
+    };
+    setting_with_title("setting-ffmpeg", title, helper_detail(k, path, version), browse)
 }
 
 fn browser_row(s: &App, k: &Kit) -> El {
     let path = s.settings.helpers.browser_executable.as_deref();
-    let (detail, status, glyph, color) = match s.tools.as_ref().map(|t| t.browser.as_ref()) {
-        None => ("Checking for CloakBrowser…".into(), "Checking", &icons::CLOCK, k.c.text_muted),
-        Some(Some(version)) => (version.clone(), "Installed", &icons::CIRCLE_CHECK, k.c.success.fg),
-        Some(None) if path.is_some() => (String::new(), "Unavailable", &icons::TRIANGLE_ALERT, k.c.warning.fg),
+    let (status, glyph, color, version, help) = match s.tools.as_ref().map(|t| t.browser.as_deref()) {
+        None => ("Checking", &icons::CLOCK, k.c.text_muted, None, None),
+        Some(Some(version)) => ("Installed", &icons::CIRCLE_CHECK, k.c.success.fg, Some(version), None),
+        Some(None) if path.is_some() => ("Unavailable", &icons::TRIANGLE_ALERT, k.c.warning.fg, None, None),
         Some(None) => (
-            "CloakBrowser downloads the first time an extension needs it.".into(),
-            "On Demand", &icons::DOWNLOAD, k.c.text_muted,
+            "On Demand", &icons::DOWNLOAD, k.c.text_muted, None,
+            Some("CloakBrowser downloads the first time an extension needs it."),
         ),
     };
     let browse = helper_browse(k, "browse-cloakbrowser", "Browse for CloakBrowser", |s, tx| {
@@ -426,7 +458,11 @@ fn browser_row(s: &App, k: &Kit) -> El {
         });
     });
     let title = helper_title(k, "CloakBrowser", status, glyph, color);
-    setting_with_title("setting-browser", title, helper_detail(k, path, detail), browse)
+    let title = match help {
+        Some(help) => setting_help(k, "setting-browser-help", &format!("CloakBrowser, {status}"), title, help),
+        None => title,
+    };
+    setting_with_title("setting-browser", title, helper_detail(k, path, version), browse)
 }
 
 fn helper_browse(k: &Kit, key: &str, label: &str, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
@@ -434,12 +470,12 @@ fn helper_browse(k: &Kit, key: &str, label: &str, press: impl Fn(&mut App, &mut 
         .on_press_tx(press).action().build(k).key(key.to_owned()).label(label.to_owned())
 }
 
-fn helper_detail(k: &Kit, path: Option<&Path>, automatic: String) -> El {
+fn helper_detail(k: &Kit, path: Option<&Path>, version: Option<&str>) -> Option<El> {
     if let Some(path) = path {
         let path = path.to_string_lossy().into_owned();
-        text(path.clone()).font(k.ty.mono).color(k.c.text_muted).truncate().help_when_truncated(path)
+        Some(text(path.clone()).font(k.ty.mono).color(k.c.text_muted).truncate().help_when_truncated(path))
     } else {
-        muted(k, automatic)
+        version.map(|value| muted(k, value))
     }
 }
 
@@ -448,25 +484,6 @@ fn helper_title(k: &Kit, title: &str, status: &str, glyph: &'static Icon, color:
         .child(icon(glyph, FLACORA.icons.inline).color(color))
         .child(text(status.to_owned()).font(k.ty.small_medium).color(color));
     row().gap(FLACORA.spacing.inline).center_y().child(setting_title(k, title)).child(status)
-}
-
-fn data_row(s: &App, k: &Kit) -> El {
-    let root = s.paths.root.clone();
-    let root_text = root.to_string_lossy().into_owned();
-    let open = widgets::icon_button(k, "open-data", &icons::SQUARE_ARROW_UP_RIGHT, "Open Folder", move |s: &mut App| {
-        s.open(&root.to_string_lossy())
-    });
-    setting(
-        k,
-        "setting-data",
-        "Data Folder",
-        text(root_text.clone())
-            .font(k.ty.mono)
-            .color(k.c.text_muted)
-            .truncate()
-            .help_when_truncated(root_text),
-        open,
-    )
 }
 
 fn cover_cache_row(_s: &App, k: &Kit) -> El {
@@ -482,7 +499,7 @@ fn cover_cache_row(_s: &App, k: &Kit) -> El {
         k,
         "setting-cover-cache",
         "Cover Art Cache",
-        muted(k, "Remove unused cached album artwork from the data folder."),
+        "Remove unused cached album artwork from the data folder.",
         clear,
     )
 }
@@ -498,7 +515,7 @@ fn history_row(s: &App, k: &Kit) -> El {
         k,
         "setting-history",
         "Library History",
-        muted(k, format!("{count} download{} remembered. Clearing it keeps the files.", if count == 1 { "" } else { "s" })),
+        format!("{count} download{} remembered. Clearing it keeps the files.", if count == 1 { "" } else { "s" }),
         control,
     )
 }

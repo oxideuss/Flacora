@@ -109,6 +109,7 @@ pub struct SettingsMetrics {
     pub preset_padding_y: f32,
     pub mode_width: f32,
     pub default_picker_width: f32,
+    pub layout_picker_width: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -190,6 +191,7 @@ pub const FLACORA: FlacoraMetrics = FlacoraMetrics {
         preset_padding_y: 7.0,
         mode_width: 248.0,
         default_picker_width: 148.0,
+        layout_picker_width: 200.0,
     },
     overlay: OverlayMetrics {
         toast_width: LAYOUT.parts.toast_width,

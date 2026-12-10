@@ -31,12 +31,21 @@ pub fn page(s: &App, k: &'static Kit, overlays: &mut Vec<El>) -> El {
             s.retry_failed_jobs()
         }));
     }
-    let head = widgets::page_header(k, "Downloads", "Paste links from your music services. They download one after another.", actions);
+    let head = widgets::page_title(k, "Downloads", actions);
     let body = if s.jobs.is_empty() { empty(s, k) } else { queue(s, k, failed_count > 0, overlays) };
     if s.confirm_action == Some(ConfirmAction::CancelAll) && active > 0 {
         overlays.push(cancel_all_dialog(s, k));
     }
     let mut page = widgets::page("downloads-page").child(head);
+    if s.installed.iter().any(|item| item.manifest.requires_update()) {
+        let open = widgets::button(k, "open-required-updates", "Go to Extensions", Some(&icons::PUZZLE),
+            ButtonVariant::Outline, |s: &mut App| s.page = Page::Extensions);
+        page = page.child(card(k, "required-updates", row().w_full().center_y().flex_wrap().gap(FLACORA.spacing.row)
+            .child(icon(&icons::TRIANGLE_ALERT, FLACORA.icons.warning).color(k.c.warning.fg))
+            .child(text("Update Required").font(k.ty.small_medium).color(k.c.warning.fg))
+            .child(text("Install updated packages to use these extensions.").font(k.ty.small).color(k.c.text_muted).grow(1.0).wrap())
+            .child(open)));
+    }
     if !s.loaded || !s.installed.is_empty() || !s.jobs.is_empty() {
         page = page.child(composer(s, k));
     }
@@ -137,7 +146,8 @@ fn composer(s: &App, k: &Kit) -> El {
     let body = col()
         .gap(FLACORA.spacing.group)
         .child(input)
-        .child(row().w_full().gap(FLACORA.spacing.section).center_y().flex_wrap().child(route(s, k, &links, collection)).child(destination))
+        .child(row().w_full().gap(FLACORA.spacing.section).center_y().justify_end().flex_wrap()
+            .children(route(s, k, &links, collection)).child(destination))
         .children(batch_service_picker(s, k, &links));
     card(k, "composer", body)
 }
@@ -184,24 +194,16 @@ fn duplicate_hint_badge(s: &App, k: &Kit, links: &[&str]) -> Option<El> {
 }
 
 /// Which extension takes the link, and its options.
-fn route(s: &App, k: &Kit, links: &[&str], collection: bool) -> El {
+fn route(s: &App, k: &Kit, links: &[&str], collection: bool) -> Option<El> {
     let muted = |t: &str| text(t.to_owned()).font(k.ty.small).color(k.c.text_muted).truncate().shrink();
     let line = row().key("route").min_h(FLACORA.queue.route_min_height).gap(FLACORA.spacing.row).center_y().flex_wrap().grow(1.0).shrink().min_w(0.0);
     if !s.loaded {
-        return line.role("status").child(Spinner::new().size(FLACORA.spinner.inline).build(k)).child(muted("Loading Extensions…"));
+        return Some(line.role("status").child(Spinner::new().size(FLACORA.spinner.inline).build(k)).child(muted("Loading Extensions…")));
     }
     if collection {
-        return line.child(muted("Open this music page and select individual tracks in Catalog."));
+        return Some(line.child(muted("Open this music page and select individual tracks in Catalog.")));
     }
-    let Some(host) = s.host() else {
-        return line.child(
-            text(direct_services_hint(s))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .shrink(),
-        );
-    };
+    let host = s.host()?;
     if s.selected().is_none()
         && let Some(resolver) = s.resolver()
     {
@@ -219,18 +221,22 @@ fn route(s: &App, k: &Kit, links: &[&str], collection: bool) -> El {
         } else {
             line.child(badge(k, &resolver.manifest.name).key("resolver"))
         };
-        return line
+        return Some(line
             .child(icon(&icons::ARROW_RIGHT, FLACORA.icons.small).color(k.c.icon_faint))
             .child(text("finds it on a service you can download from").font(k.ty.small).color(k.c.text_muted).wrap().shrink())
-            .children(duplicate_hint_badge(s, k, links));
+            .children(duplicate_hint_badge(s, k, links)));
     }
     let Some(selected) = s.selected() else {
-        return line
+        if s.route_needs_update(&host) {
+            return Some(line.child(text("This link needs an updated extension.")
+                .font(k.ty.small_medium).color(k.c.warning.fg).wrap().shrink()));
+        }
+        return Some(line
             .child(icon(&icons::TRIANGLE_ALERT, FLACORA.icons.warning).color(k.c.warning.fg))
             .child(text(format!("No installed extension handles {host}")).font(k.ty.small_medium).color(k.c.warning.fg).wrap().shrink())
             .child(widgets::button(k, "open-extensions", "Go to Extensions", None, ButtonVariant::Ghost, |s: &mut App| {
                 s.page = Page::Extensions
-            }));
+            })));
     };
 
     let mut line = line.child(muted("Using"));
@@ -239,7 +245,7 @@ fn route(s: &App, k: &Kit, links: &[&str], collection: bool) -> El {
         let names: Vec<String> = candidates.iter().map(|i| i.manifest.name.clone()).collect();
         let ids: Vec<String> = candidates.iter().map(|i| i.manifest.id.clone()).collect();
         let current = ids.iter().position(|id| *id == selected.manifest.id);
-        let key = App::service_key(&host);
+        let key = s.service_key(&host);
         line = line.child(
             widgets::segmented(k, "extension-pick", SegmentedControl::new(&names, current)
                 .label("Downloader")
@@ -258,26 +264,7 @@ fn route(s: &App, k: &Kit, links: &[&str], collection: bool) -> El {
             .child(icon(&icons::TRIANGLE_ALERT, FLACORA.icons.inline).color(k.c.warning.fg))
             .child(text("Needs FFmpeg").font(k.ty.small).color(k.c.warning.fg));
     }
-    line.children(duplicate_hint_badge(s, k, links))
-}
-
-fn direct_services_hint(s: &App) -> String {
-    let direct: Vec<&str> = crate::services::SERVICES[..crate::services::PRIMARY_DOWNLOAD_COUNT]
-        .iter()
-        .filter(|service| !s.installed_downloaders_for(service.primary_host()).is_empty())
-        .map(|service| service.name)
-        .collect();
-    let has_resolver = s.installed.iter().any(|i| i.manifest.kind == crate::extensions::Kind::Resolver);
-    let direct_part = match direct.as_slice() {
-        [] => "Install a downloader extension for direct lossless downloads.".to_owned(),
-        [only] => format!("{only} links download directly."),
-        [head @ .., last] => format!("{} and {last} links download directly.", head.join(", ")),
-    };
-    if has_resolver {
-        format!("{direct_part} Spotify, Apple Music and YouTube use a link resolver.")
-    } else {
-        direct_part
-    }
+    Some(line.children(duplicate_hint_badge(s, k, links)))
 }
 
 fn empty(s: &App, k: &Kit) -> El {
@@ -530,13 +517,12 @@ fn job_card(s: &App, k: &Kit, job: &Job, first_queued_id: Option<u64>) -> El {
         let label = if manifest.can_write_tags() { "Tag Audio" } else { manifest.kind.label() };
         meta = meta.child(widgets::badge(k, label));
         if let Some(url) = url {
-            let tip = format!("Open {}", manifest.description.trim());
             meta = meta.child(
                 Button::new(manifest.name.clone())
                     .icon(&icons::SQUARE_ARROW_UP_RIGHT)
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
-                    .help(tip)
+                    .help("Open extension website")
                     .on_press_tx(move |s: &mut App, tx| {
                         if let Err(error) = tx.open_url(&url) {
                             s.error(format!("Could not open website: {error}"));
@@ -613,12 +599,19 @@ fn choices(s: &App, k: &Kit, job: &Job) -> El {
     let resolver = job.extension.manifest.name.clone();
     let mut buttons = row().key(format!("choices-{id}")).gap(FLACORA.spacing.inline).center_y().flex_wrap();
     for (i, choice) in job.choices.iter().enumerate() {
-        let label = format!("{} via {}", choice.service.name, choice.downloader_name);
+        let (label, help) = if choice.service.name == choice.downloader_name {
+            (choice.downloader_name.clone(), format!("Download with {}", choice.downloader_name))
+        } else {
+            (
+                format!("{} via {}", choice.service.name, choice.downloader_name),
+                format!("Download from {} with {}", choice.service.name, choice.downloader_name),
+            )
+        };
         let logo = widgets::provider_logo(s, choice.service, FLACORA.artwork.provider_inline);
         let mut button = Button::new(label.clone())
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Regular)
-            .help(format!("Download from {} with {}", choice.service.name, choice.downloader_name))
+            .help(help)
             .on_press(move |s: &mut App| s.choose(id, i));
         if let Some(logo) = logo {
             button = button.label_with(move |font, ink| {

@@ -13,7 +13,13 @@ use semver::Version;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
 
+pub const MIN_PACKAGE_FORMAT: u32 = 3;
+pub const PACKAGE_UPDATE_REQUIRED: &str = "Install an updated extension package before using it.";
 pub const MIN_TAG_WRITER_VERSION: Version = Version::new(1, 0, 1);
+
+pub const METADATA_LOGOS: [(&str, &[u8]); 1] = [
+    ("musicbrainz", include_bytes!("../assets/extensions/musicbrainz.png")),
+];
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Choice {
@@ -70,15 +76,25 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StatusResponse {
+    Health,
+    NonemptyArray { field: String },
+}
+
 /// `extension.json` at the root of an extension zip.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Manifest {
     pub id: String,
     pub name: String,
     pub version: String,
+    /// Packages without the current format need to be replaced before use.
+    #[serde(default)]
+    pub package_format: u32,
     #[serde(default)]
     pub kind: Kind,
-    /// The site it works through, e.g. `lucida.to`.
+    /// The extension website used for its title link.
     #[serde(default)]
     pub description: String,
     /// Display names of the services it downloads from.
@@ -105,6 +121,9 @@ pub struct Manifest {
     /// Public HTTPS endpoint for extensions without a status command.
     #[serde(default)]
     pub status_url: Option<String>,
+    /// Optional JSON response check for the status endpoint.
+    #[serde(default)]
+    pub status_response: Option<StatusResponse>,
     #[serde(default)]
     pub options: Vec<ExtOption>,
     #[serde(default)]
@@ -118,8 +137,12 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    pub fn requires_update(&self) -> bool {
+        self.package_format < MIN_PACKAGE_FORMAT
+    }
+
     pub fn supports_lookup(&self) -> bool {
-        self.kind.is_lookup() && !self.catalog_only
+        self.kind.is_lookup() && !self.catalog_only && !self.requires_update()
     }
 
     pub fn tag_writer_update(&self) -> Option<String> {
@@ -129,17 +152,27 @@ impl Manifest {
     }
 
     pub fn can_write_tags(&self) -> bool {
-        self.writes_tags && self.tag_writer_update().is_none()
+        self.writes_tags && !self.requires_update() && self.tag_writer_update().is_none()
     }
 }
 
-/// Keep the established fallback order for installed downloaders and resolvers.
+/// Keep the established fallback order for bundled extensions.
 /// Other extensions sort by name after these.
-pub fn rank(id: &str) -> usize {
-    ["flacdownloader", "odskyler", "cyan-dl", "lucida", "doubledouble", "monochrome", "zarz", "odesli", "squigly"]
+pub fn rank(manifest: &Manifest) -> usize {
+    let (names, candidate): (&[&str], &str) = match manifest.kind {
+        Kind::Downloader => (&["Apollo", "Nereus", "Hermes", "Athena", "Zeus", "Poseidon", "Hera"], &manifest.name),
+        Kind::Resolver => (&["odesli", "squigly"], &manifest.id),
+        _ => return usize::MAX,
+    };
+    names
         .iter()
-        .position(|&known| known == id)
+        .position(|known| known.eq_ignore_ascii_case(candidate))
         .unwrap_or(usize::MAX)
+}
+
+/// Resolver flags use the installed source's stable manifest ID.
+pub fn resolver_source_key(id: &str) -> String {
+    format!("FLACORA_{}", id.to_ascii_uppercase().replace('-', "_"))
 }
 
 const WEB_RENAMES: [(&str, &str); 5] = [
@@ -239,12 +272,9 @@ pub fn is_safe_relative_path(value: &str) -> bool {
 
 fn is_disallowed_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    matches!(
+    upper.starts_with("FLACORA_") || matches!(
         upper.as_str(),
-        "FLACORA_EVENTS"
-            | "FLACORA_HOME"
-            | "FLACORA_MONOCHROME"
-            | "PATH"
+        "PATH"
             | "PATHEXT"
             | "LD_PRELOAD"
             | "LD_LIBRARY_PATH"
@@ -335,37 +365,16 @@ pub fn status_args(manifest: &Manifest, fill: &Fill) -> Vec<String> {
     manifest.status.iter().map(|a| fill_in(a, fill, None)).collect()
 }
 
-/// Built-in probes also cover previously installed packages without `status_url`.
+/// Uses the endpoint declared in the package or the website from an older manifest.
 pub fn status_url(manifest: &Manifest) -> Option<reqwest::Url> {
     if let Some(url) = &manifest.status_url {
         return https_status_url(url);
     }
-    let id = web_replacement(&manifest.id).unwrap_or(&manifest.id);
-    let endpoint = match id {
-        "betterlyrics" => "https://api.betterlyrics.org/health",
-        "cyan-dl" => "https://cyan-dl.pages.dev/version.json",
-        "deezer-web" => "https://api.deezer.com/track/3412534581",
-        "flacdownloader" => "https://flacdownloader.com/api/qobuz/track?url=https%3A%2F%2Fopen.qobuz.com%2Ftrack%2F342213756",
-        "lrc-red" => "https://lrc.red/search.json?q=Never%20Gonna%20Give%20You%20Up%20Rick%20Astley",
-        "lrclib" => "https://lrclib.net/api/get?track_name=Never%20Gonna%20Give%20You%20Up&artist_name=Rick%20Astley",
-        "lyricsplus" => "https://lyricsplus.binimum.org/health",
-        "monochrome" => "https://tracks.monochrome.st/search/tracks?q=Golden&limit=1",
-        "musicbrainz" => "https://musicbrainz.org/ws/2/isrc/USUM71703861?fmt=json",
-        "odesli" => "https://song.link/s/1CPZ5BxNNd0n0nF4Orb9JS",
-        "odskyler" => "https://hifi.odskyler.com/",
-        "qobuz-web" => "https://open.qobuz.com/track/342213756",
-        "spotify-web" => "https://open.spotify.com/embed/track/1CPZ5BxNNd0n0nF4Orb9JS",
-        "squigly" => "https://squigly.link/api/resolve/f99fhc",
-        "tidal-web" => "https://embed.tidal.com/tracks/441821360",
-        _ => {
-            let domain = manifest.description.trim().trim_start_matches("https://");
-            if !domain.contains('.') || domain.contains(['/', '?', '#', '@', ':', '\\']) {
-                return None;
-            }
-            return https_status_url(&format!("https://{domain}/"));
-        }
-    };
-    https_status_url(endpoint)
+    let domain = manifest.description.trim().trim_start_matches("https://");
+    if !domain.contains('.') || domain.contains(['/', '?', '#', '@', ':', '\\']) {
+        return None;
+    }
+    https_status_url(&format!("https://{domain}/"))
 }
 
 pub fn site_url(description: &str) -> Option<String> {

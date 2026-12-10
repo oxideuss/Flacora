@@ -1,20 +1,21 @@
 use super::*;
 
 const MANIFEST: &str = r#"{
-    "id": "odskyler", "name": "Rhythmax", "version": "0.1.0",
+    "id": "nereus", "name": "Nereus", "version": "0.1.0",
+    "package_format": 3,
     "services": ["Tidal"], "hosts": ["tidal.com"],
-    "executable": {"windows-x64": "odskyler.exe", "linux-x64": "odskyler"},
+    "executable": {"windows-x64": "nereus.exe", "linux-x64": "nereus"},
     "args": ["{url}", "--output", "{output}"],
     "options": [{
         "key": "quality", "label": "Quality", "default": "hires",
         "choices": [{"value": "lossless", "label": "Lossless"}, {"value": "hires", "label": "Hi-Res"}],
         "args": ["--quality", "{value}"]
     }],
-    "env": {"ODSKYLER_HOME": "{data}"}
+    "env": {"NEREUS_HOME": "{data}"}
 }"#;
 
 fn fill() -> Fill<'static> {
-    Fill { url: "https://tidal.com/track/1", file: "", output: "C:/Music", data: "C:/data/odskyler", browser: "C:/data/cloakbrowser" }
+    Fill { url: "https://tidal.com/track/1", file: "", output: "C:/Music", data: "C:/data/nereus", browser: "C:/data/cloakbrowser" }
 }
 
 #[test]
@@ -28,14 +29,16 @@ fn every_fixture_manifest_has_a_status_source() {
     legacy.id = "spotify-metadata".into();
     legacy.status.clear();
     assert_eq!(status_args(&spotify, &fill()), ["--status"]);
-    assert_eq!(status_url(&legacy), status_url(&spotify));
-    assert_eq!(status_url(&legacy).unwrap().host_str(), Some("open.spotify.com"));
+    assert_eq!(status_url(&spotify).unwrap().as_str(), "https://status.spotify-web.example/health");
+    legacy.status_url = None;
+    assert_eq!(status_url(&legacy).unwrap().as_str(), "https://spotify-web.example/");
 }
 
 #[test]
 fn lyricsplus_checks_the_json_health_endpoint() {
     let manifest = crate::fixtures::manifest("lyricsplus");
-    assert_eq!(status_url(&manifest).unwrap().as_str(), "https://lyricsplus.binimum.org/health");
+    assert_eq!(status_url(&manifest).unwrap().as_str(), "https://status.lyricsplus.example/health");
+    assert_eq!(manifest.status_response, Some(StatusResponse::Health));
 }
 
 #[test]
@@ -56,14 +59,14 @@ fn third_party_status_endpoints_use_https_and_can_override_the_domain() {
 #[test]
 fn manifest_parses_with_options_and_defaults() {
     let m = parse_manifest(MANIFEST).unwrap();
-    assert_eq!(m.id, "odskyler");
+    assert_eq!(m.id, "nereus");
     assert_eq!(m.options[0].default_index(), 1);
     assert!(!m.browser);
 }
 
 #[test]
 fn old_manifests_drop_excluded_services_while_retaining_other_routes() {
-    let mut data = crate::fixtures::manifest_json("lucida").clone();
+    let mut data = crate::fixtures::manifest_json("athena").clone();
     data["hosts"].as_array_mut().unwrap().push("music.yandex.ru".into());
     data["hosts"].as_array_mut().unwrap().push("www.pandora.com".into());
     data["services"].as_array_mut().unwrap().push("Yandex Music".into());
@@ -78,19 +81,19 @@ fn command_line_fills_placeholders_and_option_args() {
     let m = parse_manifest(MANIFEST).unwrap();
     let args = command_args(&m, &fill(), &[0]);
     assert_eq!(args, ["https://tidal.com/track/1", "--output", "C:/Music", "--quality", "lossless"]);
-    assert_eq!(command_env(&m, &fill()), [("ODSKYLER_HOME".to_string(), "C:/data/odskyler".to_string())]);
+    assert_eq!(command_env(&m, &fill()), [("NEREUS_HOME".to_string(), "C:/data/nereus".to_string())]);
 }
 
 #[test]
 fn bundled_downloaders_get_the_correct_browser_environment() {
     let shared_home = ("CLOAKBROWSER_HOME".into(), "C:/data/cloakbrowser".into());
     for (id, browser) in [
-        ("flacdownloader", true),
-        ("doubledouble", true),
-        ("lucida", true),
-        ("monochrome", true),
-        ("cyan-dl", false),
-        ("odskyler", false),
+        ("apollo", true),
+        ("zeus", true),
+        ("athena", true),
+        ("poseidon", true),
+        ("hermes", false),
+        ("nereus", false),
     ] {
         let manifest = crate::fixtures::manifest(id);
         assert_eq!(manifest.browser, browser, "{id}");
@@ -132,14 +135,16 @@ fn manifests_that_escape_their_folder_or_skip_the_url_are_rejected() {
         "\\\\Windows\\\\System32\\\\cmd.exe",
         "C:evil.exe",
         "C:/Windows/cmd.exe",
-        "./odskyler.exe",
+        "./nereus.exe",
         "",
     ] {
-        let escape = MANIFEST.replace("\"odskyler.exe\"", &format!("\"{bad}\""));
+        let escape = MANIFEST.replace("\"nereus.exe\"", &format!("\"{bad}\""));
         assert!(parse_manifest(&escape).is_err(), "expected rejection for {bad:?}");
     }
-    for blocked_env in ["LD_PRELOAD", "PATH", "NODE_OPTIONS", "HTTPS_PROXY", "FLACORA_HOME"] {
-        let bad_env = MANIFEST.replace("\"ODSKYLER_HOME\"", &format!("\"{blocked_env}\""));
+    let source_key = resolver_source_key("archive-source");
+    assert_eq!(source_key, "FLACORA_ARCHIVE_SOURCE");
+    for blocked_env in ["LD_PRELOAD", "PATH", "NODE_OPTIONS", "HTTPS_PROXY", "FLACORA_HOME", &source_key] {
+        let bad_env = MANIFEST.replace("\"NEREUS_HOME\"", &format!("\"{blocked_env}\""));
         assert!(parse_manifest(&bad_env).is_err(), "{blocked_env} must be rejected");
     }
     let bad_host = MANIFEST.replace("\"tidal.com\"", "\"com\"");

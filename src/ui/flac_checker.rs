@@ -20,7 +20,7 @@ pub fn page(s: &App, k: &'static Kit, overlays: &mut Vec<El>) -> El {
         actions.push(widgets::button(k, "flac-clear", "Clear Results", None, ButtonVariant::GhostMuted, |s: &mut App| s.flac_checker.clear()));
         actions.push(browse_button(k));
     }
-    let header = widgets::page_header(k, "Verifier", "Check FLAC integrity and look for source quality clues.", actions);
+    let header = widgets::page_title(k, "Verifier", actions);
     let body = if entries.is_empty() {
         let active = s.flac_drop_over;
         let title = if active { "Drop to Check" } else { "Drop FLAC Files" };

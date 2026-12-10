@@ -1,8 +1,10 @@
 # Troubleshooting
 
+Get the package for your operating system and architecture from the [latest Flacora release](https://github.com/spotbye/Flacora/releases/latest).
+
 ## macOS
 
-1. Open `Flacora-1.0.5-macos-<arch>.dmg` and drag **Flacora.app** to **Applications**.
+1. Open the downloaded `.dmg` and drag **Flacora.app** to **Applications**.
 2. Release builds are ad-hoc signed and not notarized. If macOS blocks the first launch (for example, “Apple could not verify” or “is damaged”), clear the quarantine attribute and open Flacora again:
 
 ```sh
@@ -13,9 +15,12 @@ You can also allow it under **System Settings → Privacy & Security → Open An
 
 ## Linux
 
+In the download folder, replace `<version>` and `<arch>` with the values in the AppImage filename.
+
 ```sh
-chmod +x Flacora-1.0.5-linux-x64.AppImage
-./Flacora-1.0.5-linux-x64.AppImage
+appimage='./Flacora-<version>-linux-<arch>.AppImage'
+chmod +x "$appimage"
+"$appimage"
 ```
 
 If it does not start, install FUSE (`sudo apt install fuse3`) or run it with
@@ -28,7 +33,10 @@ sandbox. Flacora's browser-based extensions automatically retry with `--no-sandb
 when that restriction is encountered. If you prefer to keep Chromium's user-namespace
 sandbox enabled, an administrator can grant permission with an AppArmor profile:
 
-1. Open **Settings → Data Folder** and find `cloakbrowser/chromium-<version>/chrome`.
+1. Find `chromium-<version>/chrome` inside `~/.local/share/flacora/cloakbrowser`.
+   If you set `XDG_DATA_HOME`, use `$XDG_DATA_HOME/flacora/cloakbrowser`.
+   If you set `FLACORA_HOME`, use `$FLACORA_HOME/cloakbrowser` instead.
+   For a custom CloakBrowser executable selected in **Settings → Helpers**, use its path.
 2. Use `sudoedit /etc/apparmor.d/flacora-cloakbrowser` and replace the example path
    below with the full path to that executable.
 

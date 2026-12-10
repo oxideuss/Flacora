@@ -420,7 +420,7 @@ impl Catalog {
 
 impl App {
     pub fn catalog_providers(&self) -> impl Iterator<Item = &Installed> {
-        self.installed.iter().filter(|i| i.manifest.catalog && !self.removing.contains(&i.manifest.id))
+        self.installed.iter().filter(|i| i.manifest.catalog && !i.manifest.requires_update() && !self.removing.contains(&i.manifest.id))
     }
 
     pub fn chosen_catalog_provider(&self) -> Option<&Installed> {
@@ -482,7 +482,15 @@ impl App {
             return Err(missing);
         }
         let mut matches = self.catalog_providers().filter(|p| extensions::host_matches(&p.manifest.hosts, host));
-        let first = matches.next().ok_or(missing)?;
+        let first = matches.next().ok_or_else(|| {
+            if self.installed.iter().any(|item| item.manifest.catalog && item.manifest.requires_update()
+                && extensions::host_matches(&item.manifest.hosts, host))
+            {
+                extensions::PACKAGE_UPDATE_REQUIRED
+            } else {
+                missing
+            }
+        })?;
         if matches.next().is_none() {
             Ok(first.manifest.id.clone())
         } else {

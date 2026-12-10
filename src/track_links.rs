@@ -96,8 +96,8 @@ mod tests {
             "https://a.bandcamp.com/track/example",
             "https://spotify.link/abcdef",
             "https://deezer.page.link/abcdef",
-            "https://song.link/s/1CPZ5BxNNd0n0nF4Orb9JS",
-            "https://squigly.link/f99fhc",
+            "https://resolver.example/s/track",
+            "https://short-link.example/abcdef",
         ] {
             assert!(!is_collection(&Url::parse(link).unwrap()), "{link}");
         }

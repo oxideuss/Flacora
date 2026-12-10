@@ -263,6 +263,7 @@ impl App {
             return;
         }
         let mut unsupported = Vec::new();
+        let mut outdated = false;
         let mut added = 0;
         let batch_service = (links.len() > 1).then(|| self.batch_service()).flatten();
         for url in links {
@@ -273,13 +274,17 @@ impl App {
             let host = extensions::url_host(&url).unwrap_or_default();
             // A downloader takes the link; otherwise a resolver finds it elsewhere first.
             let Some(extension) = self.selected_for(&host).or_else(|| self.resolver_for(&host)).cloned() else {
-                unsupported.push(host);
+                if self.route_needs_update(&host) {
+                    outdated = true;
+                } else {
+                    unsupported.push(host);
+                }
                 continue;
             };
             let picks = extension.manifest.options.iter().map(|o| self.pick_index(&extension.manifest.id, o)).collect();
             let id = self.next_job;
             self.next_job += 1;
-            let mut job = Job::queued(id, url, services::detect(&host), extension, picks, &self.settings);
+            let mut job = Job::queued(id, url, self.detect_service(&host), extension, picks, &self.settings);
             if job.extension.manifest.kind == Kind::Resolver {
                 job.batch_service = batch_service;
             }
@@ -293,6 +298,9 @@ impl App {
         if !unsupported.is_empty() {
             unsupported.dedup();
             self.warn(format!("No installed extension handles {}.", unsupported.join(", ")));
+        }
+        if outdated {
+            self.warn(extensions::PACKAGE_UPDATE_REQUIRED);
         }
         self.pump();
     }
@@ -387,7 +395,7 @@ impl App {
             .collect();
         let id = self.next_job;
         self.next_job += 1;
-        let mut job = Job::queued(id, url, services::detect(&host), extension, picks, &self.settings);
+        let mut job = Job::queued(id, url, self.detect_service(&host), extension, picks, &self.settings);
         let label = if title.trim().is_empty() {
             "track".to_owned()
         } else {
@@ -464,6 +472,10 @@ impl App {
                 continue;
             }
             let live = live.unwrap();
+            if live.manifest.requires_update() {
+                self.jobs[index].status = Status::Failed(extensions::PACKAGE_UPDATE_REQUIRED.into());
+                continue;
+            }
             let Some(program) = live.executable() else {
                 let name = live.manifest.name.clone();
                 self.jobs[index].status = Status::Failed(format!("{name} has no build for this computer"));
@@ -497,7 +509,14 @@ impl App {
             let url = job.url.clone();
             let lookup_file = job.lookup_file.clone();
             let picks = job.picks.clone();
-            let has_monochrome = manifest.kind == Kind::Resolver && !self.candidates_for("tracks.monochrome.st").is_empty();
+            let resolver_source = if manifest.kind == Kind::Resolver {
+                services::by_name("poseidon")
+                    .and_then(|service| self.source_downloader(service))
+                    .filter(|source| source.manifest.hosts.first().is_some_and(|host| !self.candidates_for(host).is_empty()))
+                    .map(|source| extensions::resolver_source_key(&source.manifest.id))
+            } else {
+                None
+            };
             let job_id = job.id;
             let Some(link) = &self.link else { return };
             let msg_send = link.sender();
@@ -542,9 +561,8 @@ impl App {
                     browser: &browser_text,
                 };
                 let mut env = helpers.command_env(&paths, &manifest, &fill);
-                if has_monochrome {
-                    env.retain(|(key, _)| !key.eq_ignore_ascii_case("FLACORA_MONOCHROME"));
-                    env.push(("FLACORA_MONOCHROME".into(), "1".into()));
+                if let Some(key) = resolver_source {
+                    env.push((key, "1".into()));
                 }
                 let spec = runner::Spec {
                     program,
@@ -793,7 +811,7 @@ impl App {
         let mut choices: Vec<(usize, usize, Choice)> = Vec::new();
         for (_, url) in &self.jobs[index].links {
             let Some(host) = extensions::url_host(url) else { continue };
-            let (Some(downloader), Some(service)) = (self.selected_for(&host), services::detect(&host)) else { continue };
+            let (Some(downloader), Some(service)) = (self.selected_for(&host), self.detect_service(&host)) else { continue };
             if choices.iter().any(|(_, _, c)| c.service.key == service.key) {
                 continue;
             }
@@ -804,7 +822,7 @@ impl App {
                 downloader: downloader.manifest.id.clone(),
                 downloader_name: downloader.manifest.name.clone(),
             };
-            choices.push((extensions::rank(&downloader.manifest.id), service_rank, choice));
+            choices.push((extensions::rank(&downloader.manifest), service_rank, choice));
         }
         choices.sort_by_key(|(rank, service, _)| (*rank, *service));
         let resolver = self.jobs[index].extension.manifest.name.clone();

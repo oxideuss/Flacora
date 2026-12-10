@@ -10,7 +10,7 @@ fn provider_display_name(name: &str) -> &str {
 }
 
 pub fn page(s: &App, k: &'static Kit) -> El {
-    let head = widgets::page_header(k, "Catalog", "Browse music services and choose tracks to send to Downloads.", Vec::new());
+    let head = widgets::page_title(k, "Catalog", Vec::new());
     let providers: Vec<_> = s.catalog_providers().collect();
     let body = if !s.loaded {
         row()
@@ -21,8 +21,14 @@ pub fn page(s: &App, k: &'static Kit) -> El {
             .child(Spinner::new().size(FLACORA.spinner.inline).build(k))
             .child(text("Loading Catalog…").font(k.ty.body).color(k.c.text_muted))
     } else if providers.is_empty() {
-        widgets::empty_state(k, "catalog-empty", &icons::SEARCH, "Install a Catalog Extension",
-            s.catalog.error.as_deref().unwrap_or("Install a catalog extension for your music service."),
+        let outdated = s.installed.iter().any(|item| item.manifest.catalog && item.manifest.requires_update());
+        let (title, detail) = if outdated {
+            ("Update Required", "Install an updated catalog extension for your music service.")
+        } else {
+            ("Install a Catalog Extension", "Install a catalog extension for your music service.")
+        };
+        widgets::empty_state(k, "catalog-empty", &icons::SEARCH, title,
+            s.catalog.error.as_deref().unwrap_or(detail),
             Some(widgets::button(k, "catalog-install", "Go to Extensions", Some(&icons::PUZZLE), ButtonVariant::Submit,
                 |s: &mut App| s.page = Page::Extensions)))
     } else {
@@ -74,8 +80,9 @@ pub fn page(s: &App, k: &'static Kit) -> El {
         }
         if let Some(error) = &s.catalog.error {
             let missing_extension = error == crate::catalog::MISSING_CATALOG_EXTENSION;
-            let title = if missing_extension { "Catalog Extension Required" } else { "Catalog Request Failed" };
-            let action = if missing_extension {
+            let outdated = error == crate::extensions::PACKAGE_UPDATE_REQUIRED;
+            let title = if outdated { "Update Required" } else if missing_extension { "Catalog Extension Required" } else { "Catalog Request Failed" };
+            let action = if missing_extension || outdated {
                 Some(widgets::button(
                     k,
                     "catalog-open-extensions",

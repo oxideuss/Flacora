@@ -21,11 +21,9 @@ const CATEGORIES: [(Kind, &str); 4] = [
 const LIST_SPRING: Spring = Spring::new(FLACORA.motion.extensions_response, FLACORA.motion.extensions_bounce);
 const EXTENSIONS_URL: &str = "https://rentry.org/flacora";
 
-fn select_filter(s: &mut App, tx: &mut Tx, filter: Option<Kind>) {
-    if s.extension_filter != filter {
-        s.extension_filter = filter;
-        tx.scroll_to_with("extension-list", 0.0, 0.0, LIST_SPRING);
-    }
+fn select_filter(s: &mut App, tx: &mut Tx, filter: Kind) {
+    s.extension_filter = Some(filter);
+    tx.scroll_to_with("extension-list", 0.0, 0.0, LIST_SPRING);
 }
 
 pub fn page(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
@@ -35,9 +33,10 @@ pub fn page(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
             "Check Extension Updates", App::check_extension_updates)
             .disabled(s.extension_update_check == CheckState::Checking));
         let checking = s.any_checking();
+        let can_check = s.installed.iter().any(|item| !item.manifest.requires_update());
         let label = if checking { "Checking Status…" } else { "Check Status" };
         actions.push(widgets::button(k, "check-extension-status", label, Some(&icons::REFRESH_CW), ButtonVariant::Outline,
-            App::check_all).disabled(checking || s.importing > 0));
+            App::check_all).disabled(!can_check || checking || s.importing > 0));
         actions.push(widgets::button(k, "remove-all-extensions", "Remove All", Some(&icons::TRASH_2), ButtonVariant::Outline, |s: &mut App| {
             if s.removing.is_empty() {
                 s.confirm_action = Some(ConfirmAction::RemoveAllExtensions);
@@ -81,43 +80,38 @@ pub fn page(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
                 (count > 0).then_some((kind, key, count))
             })
             .collect();
-        let active_filter = s.extension_filter.filter(|kind| present_categories.iter().any(|(k, _, _)| k == kind));
+        let active = present_categories.iter()
+            .find(|(kind, _, _)| s.extension_filter == Some(*kind))
+            .or_else(|| present_categories.first());
         if present_categories.len() > 1 {
-            let total = present_categories.len() + 1;
-            let mut chips = widgets::filter_group("extension-filters", "Extension Type")
-                .child(widgets::filter_button(
-                    k, "ext-filter-all".into(), format!("All ({})", s.installed.len()),
-                    active_filter.is_none(), None, |s, tx| select_filter(s, tx, None),
-                ).position_in_set(1, total));
-            for (idx, &(kind, key, count)) in present_categories.iter().enumerate() {
-                let selected = active_filter == Some(kind);
+            let total = present_categories.len();
+            let mut chips = widgets::filter_group("extension-filters", "Extension Type");
+            for (idx, category @ &(kind, key, count)) in present_categories.iter().enumerate() {
                 chips = chips.child(widgets::filter_button(
-                    k, format!("ext-filter-{key}"), format!("{} ({count})", kind.label()), selected, None,
-                    move |s, tx| select_filter(s, tx, Some(kind)),
-                ).position_in_set(idx + 2, total));
+                    k, format!("ext-filter-{key}"), format!("{} ({count})", kind.label()), active == Some(category), None,
+                    move |s, tx| select_filter(s, tx, kind),
+                ).position_in_set(idx + 1, total));
             }
             filter_bar = Some(chips);
         }
-        let mut rows = Vec::new();
-        for (kind, key) in CATEGORIES {
-            if active_filter.is_some_and(|filter| filter != kind) {
-                continue;
-            }
+        if let Some(&(kind, key, count)) = active {
             let mut installed: Vec<_> = s.installed.iter().filter(|i| i.manifest.kind == kind).collect();
-            if installed.is_empty() {
-                continue;
-            }
-            installed.sort_by_cached_key(|i| i.manifest.name.to_lowercase());
-            rows.push(section(k, kind.label(), Some(installed.len())).key(format!("extension-category-{key}")));
-            rows.push(el().key(format!("gap-after-category-{key}")).h(FLACORA.spacing.row).a11y_hidden());
+            installed.sort_by_cached_key(|i| (
+                s.extension_sorts_as_offline(&i.manifest.id),
+                display_label(&i.manifest).to_lowercase(),
+            ));
+            let mut rows = vec![
+                section(k, kind.label(), Some(count)).key(format!("extension-category-{key}")),
+                el().key(format!("gap-after-category-{key}")).h(FLACORA.spacing.row).a11y_hidden(),
+            ];
             for extension in installed {
                 rows.push(extension_card(s, k, extension));
                 rows.push(el().key(format!("gap-after-card-{}", extension.manifest.id)).h(FLACORA.spacing.row).a11y_hidden());
             }
+            // Grow the gaps with the rows so they do not snap shut at the end of a collapse.
+            rows.pop();
+            list = list.children(rows.into_iter().map(|row| row.fold_glide(LIST_SPRING).fold_feather(FLACORA.motion.extensions_feather)));
         }
-        // Grow the gaps with the rows so they do not snap shut at the end of a collapse.
-        rows.pop();
-        list = list.children(rows.into_iter().map(|row| row.fold_glide(LIST_SPRING).fold_feather(FLACORA.motion.extensions_feather)));
     }
     if let Some(chips) = filter_bar {
         page = page.child(chips);
@@ -144,6 +138,12 @@ fn remove_all_dialog(s: &App, k: &Kit) -> El {
 
 fn update_summary(s: &App, k: &Kit) -> El {
     let mut summary = col().gap(FLACORA.spacing.small).child(download_link(k));
+    let required = s.installed.iter().filter(|item| item.manifest.requires_update()).count();
+    if required > 0 {
+        let label = if required == 1 { "extension needs" } else { "extensions need" };
+        summary = summary.child(text(format!("{required} {label} an update before use."))
+            .key("required-update-summary").role("status").font(k.ty.small).color(k.c.warning.fg).wrap());
+    }
     let message = match s.extension_update_check {
         CheckState::Idle => return summary,
         CheckState::Checking => "Checking extension versions…".to_owned(),
@@ -151,7 +151,8 @@ fn update_summary(s: &App, k: &Kit) -> El {
             "Could not check updates. Try again.".to_owned()
         } else { "Could not check updates. Try again. Previous results are kept.".to_owned() },
         CheckState::Ready => {
-            let count = s.installed.iter().filter(|i| extension_updates::newer(&s.extension_versions, &i.manifest.id, &i.manifest.version).is_some()).count();
+            let count = s.installed.iter().filter(|i| !i.manifest.requires_update()
+                && extension_updates::newer(&s.extension_versions, &i.manifest.id, &i.manifest.version).is_some()).count();
             if count > 0 { format!("{count} update{} available. Download packages manually.", if count == 1 { "" } else { "s" }) }
             else { "Version information checked.".to_owned() }
         }
@@ -195,18 +196,25 @@ fn extension_card(s: &App, k: &Kit, installed: &Installed) -> El {
     let manifest = &installed.manifest;
     let id = &manifest.id;
     let kind = manifest.kind;
-    let website = manifest
-        .description
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| manifest.description.trim().strip_prefix("http://"))
-        .unwrap_or(manifest.description.trim());
-    let site_url = crate::extensions::site_url(&manifest.description);
+    let label = display_label(manifest);
+    let mut name = text(label.to_owned()).key(format!("site-{id}")).font(k.ty.body_medium).color(k.c.text_strong);
+    if kind != Kind::Downloader
+        && let Some(url) = crate::extensions::site_url(&manifest.description)
+    {
+        name = name
+            .link(Link::new(0..label.len(), url).hover(LinkPaint::new().underline(k.c.text_strong)))
+            .help("Open extension website")
+            .on_link(|s: &mut App, url, tx| {
+                if let Err(error) = tx.open_url(url) {
+                    s.error(format!("Could not open website: {error}"));
+                }
+            });
+    }
 
     let mut title = row().gap(FLACORA.spacing.label).center_y().flex_wrap()
-        .child(text(manifest.name.clone()).font(k.ty.body_medium).color(k.c.text_strong))
+        .child(name)
         .child(badge(k, format!("v{}", manifest.version)));
-    if let Some(latest) = extension_updates::newer(&s.extension_versions, id, &manifest.version) {
+    if !manifest.requires_update() && let Some(latest) = extension_updates::newer(&s.extension_versions, id, &manifest.version) {
         let update_text = format!("v{latest} available");
         let link = Link::new(0..update_text.len(), EXTENSIONS_URL)
             .hover(LinkPaint::new().underline(k.c.info.fg));
@@ -227,36 +235,14 @@ fn extension_card(s: &App, k: &Kit, installed: &Installed) -> El {
         );
     }
     let mut info = col().items_start().gap(FLACORA.spacing.label).grow(1.0).shrink().min_w(0.0).child(title);
-    if !website.is_empty() {
-        if let Some(href) = site_url {
-            let link = Link::new(0..website.len(), href)
-                .hover(LinkPaint::new().color(k.c.text_base).underline(k.c.text_base));
-            info = info.child(
-                text(website.to_owned()).key(format!("site-{id}"))
-                    .font(k.ty.text_small).color(k.c.text_muted).truncate()
-                    .link(link)
-                    .on_link(|s: &mut App, url, tx| {
-                        if let Err(error) = tx.open_url(url) {
-                            s.error(format!("Could not open website: {error}"));
-                        }
-                    }),
-            );
-        } else {
-            info = info.child(
-                text(website.to_owned())
-                    .key(format!("desc-{id}"))
-                    .font(k.ty.text_small)
-                    .color(k.c.text_muted)
-                    .wrap(),
-            );
-        }
-    }
-    if !kind.is_lookup() {
-        let service_names = s.services_of(id, &manifest.services);
-        if !service_names.is_empty() {
-            info = info.child(row().key(format!("services-{id}")).gap(FLACORA.spacing.label).center_y().flex_wrap()
-                .children(service_names.iter().map(|service| service_badge(s, k, service))));
-        }
+    let service_names = match kind {
+        Kind::Lyrics => &[],
+        Kind::Metadata => manifest.services.as_slice(),
+        Kind::Downloader | Kind::Resolver => s.services_of(id, &manifest.services),
+    };
+    if !service_names.is_empty() {
+        info = info.child(row().key(format!("services-{id}")).gap(FLACORA.spacing.label).center_y().flex_wrap()
+            .children(service_names.iter().map(|service| service_badge(s, k, manifest, service))));
     }
     let header = row().key("header").w_full().gap(FLACORA.spacing.media).center_y()
         .child(kind_tile(k, id, kind))
@@ -264,17 +250,16 @@ fn extension_card(s: &App, k: &Kit, installed: &Installed) -> El {
         .child(card_actions(s, k, installed));
     let mut body = col().w_full().child(header);
     if let Some((reason, color)) = status_issue(s, k, id) {
-        body = body.child(
-            text(reason)
-                .key(format!("status-detail-{id}"))
-                .w_full()
-                .pt(FLACORA.spacing.inline)
-                .font(k.ty.text_xsmall)
-                .color(color)
-                .wrap(),
-        );
+        let open = s.extension_status_details.as_deref() == Some(id);
+        let issue = text(reason).key(format!("status-detail-{id}"))
+            .w_full().font(k.ty.text_xsmall).color(color).wrap();
+        let details_id = id.clone();
+        body = body.child(crate::astryx::status_details(k, open, issue, move |s: &mut App| {
+            s.extension_status_details = (s.extension_status_details.as_deref() != Some(details_id.as_str()))
+                .then(|| details_id.clone());
+        }).key(format!("status-details-{id}")).pt(FLACORA.spacing.inline));
     }
-    if !manifest.options.is_empty() && s.extension_settings.as_deref() == Some(id) {
+    if !manifest.requires_update() && !manifest.options.is_empty() && s.extension_settings.as_deref() == Some(id) {
         let mut options = col().key(format!("extension-options-{id}")).w_full().gap(FLACORA.spacing.inline);
         for option in &manifest.options {
             options = options.child(
@@ -309,14 +294,25 @@ fn kind_tile(k: &Kit, id: &str, kind: Kind) -> El {
         .child(icon(glyph, FLACORA.artwork.kind_glyph).key(glyph.name).color(ink).a11y_hidden())
 }
 
-fn service_badge(s: &App, k: &Kit, name: &str) -> El {
+fn display_label(manifest: &crate::extensions::Manifest) -> &str {
+    if manifest.id == "lrc-red" { "LRC Red" } else { &manifest.name }
+}
+
+fn service_badge(s: &App, k: &Kit, manifest: &crate::extensions::Manifest, name: &str) -> El {
     let service = services::by_name(name);
-    if let Some(service) = service
-        && let Some(logo) = widgets::provider_logo(s, service, FLACORA.artwork.provider_inline)
-    {
-        return badge_with_icon(k, service.name, logo);
+    let size = FLACORA.artwork.provider_inline;
+    let logo = service.and_then(|service| widgets::provider_logo(s, service, size)).or_else(|| {
+        if manifest.kind == Kind::Metadata && name.eq_ignore_ascii_case(&manifest.name) {
+            widgets::metadata_logo(s, &manifest.id, size)
+        } else {
+            None
+        }
+    });
+    let label = if name == manifest.name { display_label(manifest) } else { name };
+    if let Some(logo) = logo {
+        return badge_with_icon(k, service.map_or(label, |service| service.name), logo);
     }
-    service_chip(k, service, name)
+    service_chip(k, service, label)
 }
 
 fn card_actions(s: &App, k: &Kit, installed: &Installed) -> El {
@@ -350,7 +346,7 @@ fn card_actions(s: &App, k: &Kit, installed: &Installed) -> El {
         .disabled(disabled)
     };
     let mut actions = row().gap(FLACORA.spacing.inline).center_y();
-    if !installed.manifest.options.is_empty() {
+    if !installed.manifest.requires_update() && !installed.manifest.options.is_empty() {
         let id = id.clone();
         let expanded = s.extension_settings.as_deref() == Some(&id);
         let mut gear = widgets::icon_button(k, &format!("configure-{id}"), &icons::SETTINGS, "Extension Settings", move |s: &mut App| {
@@ -370,9 +366,13 @@ fn card_actions(s: &App, k: &Kit, installed: &Installed) -> El {
         "Open Data Folder",
         move |s: &mut App| s.open_extension_data(&data_id),
     ));
-    actions
-        .child(online_status(s, k, id))
-        .child(remove)
+    let status = if installed.manifest.requires_update() {
+        status_badge(k, &icons::TRIANGLE_ALERT, "Update Required", Some(k.c.warning))
+            .key(format!("required-update-{id}")).help(crate::extensions::PACKAGE_UPDATE_REQUIRED)
+    } else {
+        online_status(s, k, id)
+    };
+    actions.child(status).child(remove)
 }
 
 fn status_issue(s: &App, k: &Kit, id: &str) -> Option<(String, rune::Color)> {
@@ -382,6 +382,8 @@ fn status_issue(s: &App, k: &Kit, id: &str) -> Option<(String, rune::Color)> {
     match s.extension_status.get(id) {
         Some(ExtensionStatus::Offline(reason)) if !reason.trim().is_empty() => Some((reason.clone(), k.c.danger.fg)),
         Some(ExtensionStatus::Unknown(reason)) if !reason.trim().is_empty() => Some((reason.clone(), k.c.warning.fg)),
+        Some(ExtensionStatus::Services(services)) if services.is_empty() =>
+            Some(("The extension reported no online services.".into(), k.c.danger.fg)),
         _ => None,
     }
 }
@@ -394,10 +396,10 @@ fn online_status(s: &App, k: &Kit, id: &str) -> El {
         match s.extension_status.get(id) {
             Some(ExtensionStatus::Online) => (&icons::CIRCLE_CHECK, "Online", Some(k.c.success), "The status endpoint responded successfully."),
             Some(ExtensionStatus::Degraded) => (&icons::TRIANGLE_ALERT, "Degraded", Some(k.c.warning), "The endpoint reports degraded service."),
-            Some(ExtensionStatus::Offline(reason)) => (&icons::CIRCLE_X, "Offline", Some(k.c.danger), reason.as_str()),
-            Some(ExtensionStatus::Unknown(reason)) => (&icons::TRIANGLE_ALERT, "Status Unknown", Some(k.c.warning), reason.as_str()),
+            Some(ExtensionStatus::Offline(_)) => (&icons::CIRCLE_X, "Offline", Some(k.c.danger), "The extension is offline."),
+            Some(ExtensionStatus::Unknown(_)) => (&icons::TRIANGLE_ALERT, "Status Unknown", Some(k.c.warning), "The extension status is unknown."),
             Some(ExtensionStatus::Services(services)) if services.is_empty() =>
-                (&icons::CIRCLE_X, "Offline", Some(k.c.danger), "The extension reported no online services."),
+                (&icons::CIRCLE_X, "Offline", Some(k.c.danger), "The extension is offline."),
             Some(ExtensionStatus::Services(_)) => (&icons::CIRCLE_CHECK, "Online", Some(k.c.success), "The extension reported online services."),
             None => (&icons::CLOCK, "Not Checked", None, "Online status has not been checked yet."),
         }
@@ -408,7 +410,8 @@ fn online_status(s: &App, k: &Kit, id: &str) -> El {
     let badge = status_badge(k, glyph, label, colors);
     if can_recheck {
         let id = id.to_owned();
-        return row().h(FLACORA.badge.interactive_height).center().radius(FLACORA.badge.status_radius)
+        return row().h(FLACORA.badge.interactive_height).px(FLACORA.spacing.small)
+            .center().radius(FLACORA.badge.status_radius)
             .role("button")
             .label(label)
             .key(key).help(help)

@@ -87,8 +87,7 @@ pub(crate) fn on_key(s: &mut App, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> boo
         s.dismiss_page_overlays();
         true
     } else if MOD_5.matches_tx(ev, tx) {
-        s.page = Page::Settings;
-        s.dismiss_page_overlays();
+        s.show_settings();
         true
     } else if MOD_6.matches_tx(ev, tx) {
         s.page = Page::FlacChecker;
@@ -215,8 +214,14 @@ fn main() {
             ("catalog-missing-extension", fixtures::catalog_missing_extension),
             ("lookup-queue", fixtures::lookup_queue),
             ("extensions", fixtures::extensions_page),
+            ("required-extension-updates", fixtures::required_extension_updates_list),
+            ("downloads-required-extension-updates", fixtures::required_extension_updates),
             ("extension-badges", fixtures::extension_badges),
+            ("extension-lyrics", fixtures::extension_lyrics),
+            ("extension-metadata-badges", fixtures::extension_metadata_badges),
             ("extension-status", fixtures::extension_status),
+            ("extension-offline-order", fixtures::extension_offline_order),
+            ("extension-offline-details", fixtures::extension_offline_details),
             ("extension-options", fixtures::extension_options),
             ("cover-art-size", fixtures::cover_art_size),
             ("extension-updates", fixtures::extension_updates_available),
@@ -232,11 +237,13 @@ fn main() {
             ("notifications", fixtures::notifications),
             ("settings", fixtures::settings),
             ("settings-default-dropdown", fixtures::settings_default_dropdown),
+            ("settings-live-defaults", fixtures::settings_live_defaults),
             ("settings-customized", fixtures::settings_customized),
             ("settings-reset-downloads", fixtures::settings_reset_downloads),
             ("settings-matcha", fixtures::settings_matcha),
             ("settings-update-available", fixtures::settings_update_available),
             ("output-settings", fixtures::output_settings),
+            ("settings-numbered-output", fixtures::numbered_output_settings),
             ("settings-auto-tag-available", fixtures::auto_tag_available_settings),
             ("settings-auto-tag", fixtures::auto_tag_settings),
             ("settings-without-ffmpeg", fixtures::settings_without_ffmpeg),

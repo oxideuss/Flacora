@@ -8,24 +8,25 @@ fn status_checks_distinguish_outages_from_inconclusive_responses() {
     for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
         assert!(matches!(http_status(status), ExtensionStatus::Unknown(_)));
     }
-    assert_eq!(reported_health("betterlyrics", &serde_json::json!({"status": "degraded"})), Some(ExtensionStatus::Degraded));
-    assert!(matches!(reported_health("betterlyrics", &serde_json::json!({"status": "unhealthy"})), Some(ExtensionStatus::Offline(_))));
+    assert_eq!(reported_health(&StatusResponse::Health, &serde_json::json!({"status": "degraded"})), Some(ExtensionStatus::Degraded));
+    assert!(matches!(reported_health(&StatusResponse::Health, &serde_json::json!({"status": "unhealthy"})), Some(ExtensionStatus::Offline(_))));
 }
 
 #[test]
-fn musicbrainz_requires_a_recording_in_the_status_response() {
-    assert_eq!(reported_health("musicbrainz", &serde_json::json!({"recordings":[{"id":"recording-id"}]})), Some(ExtensionStatus::Online));
-    assert_eq!(reported_health("musicbrainz", &serde_json::json!({"recordings":[]})), None);
+fn status_response_checks_the_declared_array_field() {
+    let profile = StatusResponse::NonemptyArray { field: "items".into() };
+    assert_eq!(reported_health(&profile, &serde_json::json!({"items":[{"id":"recording-id"}]})), Some(ExtensionStatus::Online));
+    assert_eq!(reported_health(&profile, &serde_json::json!({"items":[]})), None);
 }
 
 #[test]
-fn musicbrainz_retries_respect_the_api_interval_and_retry_after() {
+fn rate_limited_probes_respect_the_api_interval_and_retry_after() {
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let date = httpdate::fmt_http_date(now + Duration::from_secs(5));
-    assert_eq!(musicbrainz_retry_delay(Some(&date), now), Some(Duration::from_secs(5)));
-    assert_eq!(musicbrainz_retry_delay(Some("0"), now), Some(MUSICBRAINZ_INTERVAL));
-    assert_eq!(musicbrainz_retry_delay(Some("15"), now), None);
-    assert_eq!(musicbrainz_retry_delay(None, now), Some(Duration::from_secs(3)));
+    assert_eq!(probe_retry_delay(Some(&date), now), Some(Duration::from_secs(5)));
+    assert_eq!(probe_retry_delay(Some("0"), now), Some(PROBE_INTERVAL));
+    assert_eq!(probe_retry_delay(Some("15"), now), None);
+    assert_eq!(probe_retry_delay(None, now), Some(Duration::from_secs(3)));
 }
 
 #[test]
@@ -35,7 +36,10 @@ fn download_layout_and_automatic_tagging_default_for_old_settings_and_persist() 
     let mut settings = load_settings(&paths);
     assert_eq!(settings.layout, crate::output::Layout::default());
     assert!(!settings.auto_tag);
-    settings.layout = crate::output::Layout { filename: crate::output::Filename::TitleArtist, folders: crate::output::Folders::ArtistAlbum };
+    settings.layout = crate::output::Layout {
+        filename: crate::output::Filename::NumberedArtistTitle,
+        folders: crate::output::Folders::TrackArtistAlbum,
+    };
     settings.auto_tag = true;
     save_settings(&paths, &settings).unwrap();
     assert_eq!(load_settings(&paths), settings);
@@ -67,9 +71,9 @@ fn temp_root(name: &str) -> (tempfile::TempDir, Paths) {
 
 /// Writes a package with the given manifest version and, optionally, the executable.
 fn package(dir: &Path, version: &str, with_exe: bool) -> PathBuf {
-    let mut manifest = crate::fixtures::manifest_json("odskyler").clone();
+    let mut manifest = crate::fixtures::manifest_json("nereus").clone();
     manifest["version"] = version.into();
-    package_with_manifest(dir, &format!("odskyler-{version}"), &manifest.to_string(), with_exe)
+    package_with_manifest(dir, &format!("nereus-{version}"), &manifest.to_string(), with_exe)
 }
 
 fn package_with_manifest(dir: &Path, name: &str, manifest: &str, with_exe: bool) -> PathBuf {
@@ -85,6 +89,50 @@ fn package_with_manifest(dir: &Path, name: &str, manifest: &str, with_exe: bool)
     }
     zip.finish().unwrap();
     path
+}
+
+#[test]
+fn installing_an_updated_package_replaces_the_disabled_package_and_keeps_user_data() {
+    let (_guard, paths) = temp_root("package-format");
+    let mut old = crate::fixtures::manifest_json("apollo").clone();
+    let stable_id = "original-source";
+    old["id"] = stable_id.into();
+    old["name"] = "Original Downloader".into();
+    old.as_object_mut().unwrap().remove("package_format");
+    let old_package = package_with_manifest(&paths.root, "old", &old.to_string(), true);
+    assert_eq!(install_file(&paths, &old_package, |_| true).unwrap_err(), extensions::PACKAGE_UPDATE_REQUIRED);
+
+    old["package_format"] = 2.into();
+    let old_package = package_with_manifest(&paths.root, "previous-format", &old.to_string(), true);
+    assert_eq!(install_file(&paths, &old_package, |_| true).unwrap_err(), extensions::PACKAGE_UPDATE_REQUIRED);
+    let dir = paths.extension(stable_id);
+    fs::create_dir_all(&dir).unwrap();
+    unpack(&old_package, &dir).unwrap();
+    let installed = load_installed(&paths).remove(0);
+    assert!(installed.manifest.requires_update() && installed.executable().is_none());
+    assert_eq!(check_status(&paths, &HelperPaths::default(), &installed),
+        ExtensionStatus::Unknown(extensions::PACKAGE_UPDATE_REQUIRED.into()));
+
+    let data = paths.data(stable_id);
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("preferences"), b"keep").unwrap();
+    let mut settings = Settings::default();
+    settings.preferred.insert("tidal".into(), stable_id.into());
+    save_settings(&paths, &settings).unwrap();
+
+    let mut updated = crate::fixtures::manifest_json("apollo").clone();
+    updated["id"] = stable_id.into();
+    updated["version"] = "1.0.99".into();
+    let package = package_with_manifest(&paths.root, "updated", &updated.to_string(), true);
+    let replacement = install_file(&paths, &package, |_| true).unwrap();
+    assert_eq!(replacement.dir, dir);
+    let installed = load_installed(&paths);
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].manifest.name, "Apollo");
+    assert_eq!(installed[0].manifest.version, "1.0.99");
+    assert!(replacement.executable().unwrap().is_file());
+    assert_eq!(fs::read(data.join("preferences")).unwrap(), b"keep");
+    assert_eq!(load_settings(&paths), settings);
 }
 
 #[test]
@@ -116,9 +164,9 @@ fn web_package_replaces_its_legacy_metadata_install_only_when_idle() {
 fn universal_packages_install_and_select_the_current_platform_executable() {
     let (_guard, paths) = temp_root("universal");
     let platforms = ["windows-x64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"];
-    let mut manifest = crate::fixtures::manifest_json("odskyler").clone();
+    let mut manifest = crate::fixtures::manifest_json("nereus").clone();
     let executables: serde_json::Map<String, serde_json::Value> = platforms.iter().map(|platform| {
-        let name = if *platform == "windows-x64" { "odskyler.exe" } else { "odskyler" };
+        let name = if *platform == "windows-x64" { "nereus.exe" } else { "nereus" };
         ((*platform).to_owned(), format!("bin/{platform}/{name}").into())
     }).collect();
     manifest["executable"] = executables.clone().into();
@@ -135,7 +183,7 @@ fn universal_packages_install_and_select_the_current_platform_executable() {
     let mut envelope = FEXT_HEADER.to_vec();
     envelope.extend_from_slice(&nonce);
     envelope.extend_from_slice(&payload);
-    let package = paths.root.join("odskyler-1.0.1.fext");
+    let package = paths.root.join("nereus-1.0.1.fext");
     fs::write(&package, envelope).unwrap();
     let installed = install_file(&paths, &package, |_| true).unwrap();
     let platform = crate::extensions::platform();
@@ -156,7 +204,7 @@ fn universal_packages_install_and_select_the_current_platform_executable() {
 fn a_package_file_installs_and_a_newer_one_replaces_it() {
     let (_guard, paths) = temp_root("install");
     let first = install_file(&paths, &package(&paths.root, "0.1.0", true), |_| true).unwrap();
-    assert_eq!(first.manifest.id, "odskyler");
+    assert_eq!(first.manifest.id, "nereus");
     assert!(first.executable().unwrap().is_file());
 
     let update = package(&paths.root, "0.2.0", true);
@@ -233,13 +281,13 @@ fn custom_helpers_are_passed_to_extensions_that_request_them() {
     };
     let browser = paths.browser();
     let fill = extensions::Fill { url: "", file: "", output: "", data: "", browser: &browser.to_string_lossy() };
-    let env = helpers.command_env(&paths, &crate::fixtures::manifest("odskyler"), &fill);
+    let env = helpers.command_env(&paths, &crate::fixtures::manifest("nereus"), &fill);
     let (_, path) = env.iter().find(|(name, _)| name == "PATH").unwrap();
     assert_eq!(std::env::split_paths(path).next(), helpers.ffmpeg_dir);
     assert!(env.iter().any(|(name, value)| name == "FLACORA_HOME" && *value == paths.root.to_string_lossy()));
     assert!(!env.iter().any(|(name, _)| name == "CLOAKBROWSER_EXECUTABLE"));
 
-    let env = helpers.command_env(&paths, &crate::fixtures::manifest("doubledouble"), &fill);
+    let env = helpers.command_env(&paths, &crate::fixtures::manifest("zeus"), &fill);
     assert!(env.iter().any(|(name, value)| name == "CLOAKBROWSER_EXECUTABLE"
         && *value == helpers.browser_executable.as_ref().unwrap().to_string_lossy()));
     assert!(!env.iter().any(|(name, _)| name == "PATH"));
@@ -259,7 +307,7 @@ fn a_package_without_its_executable_leaves_the_installed_one_alone() {
 fn a_dropped_package_cannot_replace_an_extension_in_use() {
     let (_guard, paths) = temp_root("in-use");
     install_file(&paths, &package(&paths.root, "0.1.0", true), |_| true).unwrap();
-    let error = install_file(&paths, &package(&paths.root, "0.2.0", true), |id| id != "odskyler").unwrap_err();
+    let error = install_file(&paths, &package(&paths.root, "0.2.0", true), |id| id != "nereus").unwrap_err();
     assert!(error.contains("is in use"), "{error}");
     assert_eq!(load_installed(&paths)[0].manifest.version, "0.1.0");
 }
@@ -278,7 +326,7 @@ fn packages_with_symlinks_or_excessive_size_are_rejected() {
     let symlink_pkg = paths.root.join("symlink.fext");
     {
         let mut zip = zip::ZipWriter::new(File::create(&symlink_pkg).unwrap());
-        zip.add_symlink("odskyler.exe", "/bin/sh", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.add_symlink("nereus.exe", "/bin/sh", zip::write::SimpleFileOptions::default()).unwrap();
         zip.finish().unwrap();
     }
     let error = install_file(&paths, &symlink_pkg, |_| true).unwrap_err();
