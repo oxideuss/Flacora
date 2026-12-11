@@ -36,10 +36,10 @@ pub fn page(s: &App, k: &Kit, dark: bool, overlays: &mut Vec<El>) -> El {
         .child(group(k, "group-defaults", default_rows(s, k, overlays)))
         .child(helpers_heading(s, k))
         .child(group(k, "group-helpers", vec![ffmpeg_row(s, k), browser_row(s, k)]))
-        .child(reset_section(k, "Queue", "reset-queue", s.settings.max_concurrent_jobs != defaults.max_concurrent_jobs, |s| {
-            s.set_max_concurrent_jobs(store::DEFAULT_MAX_CONCURRENT_JOBS);
-        }))
-        .child(group(k, "group-queue", vec![concurrency_row(s, k)]))
+        .child(reset_section(k, "Queue", "reset-queue", s.settings.max_concurrent_jobs != defaults.max_concurrent_jobs || s.settings.resume_queue_on_start
+            || s.settings.resolver_failover != defaults.resolver_failover || s.settings.retry_limit != defaults.retry_limit
+            || s.settings.job_timeout_seconds != defaults.job_timeout_seconds || s.settings.downloader_failover != defaults.downloader_failover || !s.settings.destination_services.is_empty() || s.settings.force_destination, App::reset_queue_settings))
+        .child(group(k, "group-queue", vec![concurrency_row(s, k), queue_startup_row(s, k), destination_row(s, k, overlays), destination_fallback_row(s, k), force_destination_row(s, k), resolver_failover_row(s, k), downloader_failover_row(s, k), retry_limit_row(s, k)]))
         .child(section(k, "Storage", None))
         .child(group(k, "group-storage", vec![cover_cache_row(s, k), history_row(s, k)]));
     if downloads_changed && s.confirm_action == Some(ConfirmAction::ResetDownloadSettings) {
@@ -267,6 +267,65 @@ fn auto_tag_row(s: &App, k: &Kit) -> El {
     setting(k, "setting-auto-tag", label,
         "Update tags and cover art on new FLACs with a matching Web extension.",
         crate::astryx::switch(k, "auto-tag", label, on, App::toggle_auto_tag))
+}
+
+fn queue_startup_row(s: &App, k: &Kit) -> El {
+    let label = "Start Restored Queue Automatically";
+    setting(k, "setting-queue-startup", label,
+        "Start queued work after reopening the app. Interrupted transfers restart unless the extension supports recovery.",
+        crate::astryx::switch(k, "queue-startup", label, s.settings.resume_queue_on_start, |s: &mut App| {
+            s.set_resume_queue_on_start(!s.settings.resume_queue_on_start);
+        }))
+}
+
+fn resolver_failover_row(s: &App, k: &Kit) -> El {
+    let label = "Try Another Link Resolver";
+    setting(k, "setting-resolver-failover", label, "Try another compatible installed resolver when the preferred one fails.",
+        crate::astryx::switch(k, "resolver-failover", label, s.settings.resolver_failover, |s: &mut App| {
+            s.set_resolver_failover(!s.settings.resolver_failover);
+        }))
+}
+
+fn destination_row(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let mut labels = vec!["Ask Each Time".to_owned()];
+    labels.extend(SERVICES[..crate::services::PRIMARY_DOWNLOAD_COUNT].iter().map(|service| service.name.to_owned()));
+    let current = s.settings.destination_services.first().and_then(|key| SERVICES[..crate::services::PRIMARY_DOWNLOAD_COUNT].iter().position(|service| service.key == key)).map_or(0, |index| index+1);
+    let control = Dropdown::new("resolved-destination", "Service After Resolving", &labels).selected(current)
+        .open(s.settings_picker_open == Some("destination")).width(FLACORA.settings.default_picker_width)
+        .build(k, overlays, |s: &mut App, open| s.settings_picker_open = open.then_some("destination"),
+            |s: &mut App, index| s.set_destination(index.checked_sub(1).and_then(|index| SERVICES[..crate::services::PRIMARY_DOWNLOAD_COUNT].get(index))));
+    setting(k, "setting-destination", "Service After Resolving", "Choose a destination for future resolved links. Missing services remain waiting for your choice.", control)
+}
+
+fn destination_fallback_row(s: &App, k: &Kit) -> El {
+    let mut buttons = row().gap(FLACORA.spacing.label).flex_wrap();
+    for service in &SERVICES[..crate::services::PRIMARY_DOWNLOAD_COUNT] {
+        let index = s.settings.destination_services.iter().position(|key| key == service.key);
+        let label = index.map_or_else(|| service.name.to_owned(), |index| format!("{}. {}", index+1, service.name));
+        buttons = buttons.child(Button::new(label).variant(if index.is_some() { ButtonVariant::Submit } else { ButtonVariant::Neutral })
+            .control_size(ControlSize::Small).disabled(s.settings.destination_services.is_empty() || index == Some(0))
+            .on_press(move |s: &mut App| s.toggle_destination_fallback(service)).compact().build(k).key(format!("destination-fallback-{}",service.key)));
+    }
+    setting(k, "setting-destination-fallback", "Allowed Alternatives", "Click services in the order you allow. Used when an earlier destination is absent. A failed download can change platforms only with a known ISRC and compatible quality. Click again to remove.", buttons)
+}
+
+fn force_destination_row(s: &App, k: &Kit) -> El {
+    let label = "Resolve All Links to Selected Service";
+    setting(k, "setting-force-destination", label, "Also resolve directly downloadable links through your selected destination policy. Requires a compatible resolver.",
+        crate::astryx::switch(k,"force-destination", label,s.settings.force_destination, App::toggle_force_destination))
+}
+
+fn downloader_failover_row(s: &App, k: &Kit) -> El {
+    let label = "Try Another Downloader";
+    setting(k, "setting-downloader-failover", label,"Try another installed extension on the same platform, preserving declared quality and options. Completed audio is kept for local recovery.",
+        crate::astryx::switch(k,"downloader-failover",label,s.settings.downloader_failover,App::toggle_downloader_failover))
+}
+
+fn retry_limit_row(s: &App, k: &Kit) -> El {
+    let labels = ["1", "2", "3", "4", "5"];
+    setting(k, "setting-retry-limit", "Automatic Attempt Limit", "Maximum attempts per stage, including alternative extensions. Rate limits retain their waiting period.",
+        widgets::segmented(k, "retry-limit", SegmentedControl::new(&labels, Some(s.settings.retry_limit.saturating_sub(1) as usize))
+            .label("Automatic Attempt Limit").on_pick(|s: &mut App, index, _| s.set_retry_limit(index+1))))
 }
 
 fn layout_preview(output: &std::path::Path, layout: Layout) -> String {

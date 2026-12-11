@@ -68,6 +68,13 @@ fn version_updates_are_informational_and_disappear_after_manual_replacement() {
     rt.invalidate();
     rt.frame(1.0);
     assert!(rt.find("extension-update-hermes").is_none());
+
+    let mut current = runtime(fixtures::extension_updates_current);
+    for item in &current.state.installed {
+        assert!(current.find(&format!("extension-update-{}", item.manifest.id)).is_none());
+    }
+    tap(&mut current, "check-extension-updates");
+    assert_eq!(current.state.extension_update_check, CheckState::Checking);
 }
 
 #[test]
@@ -646,4 +653,17 @@ fn extension_names_open_websites_without_displaying_domains() {
         tap(&mut rt, &key);
         assert_eq!(rt.take_url_requests(), [format!("https://{domain}")]);
     }
+}
+
+#[test]
+fn renamed_installations_use_canonical_controls_and_keep_queued_options() {
+    let mut rt=runtime(fixtures::extension_identity_migration);
+    assert!(rt.find("ext-hera").is_some());assert!(rt.find("ext-previous-downloader").is_none());
+    assert_eq!(rt.state.settings.preferred["tidal"],"hera");assert_eq!(rt.state.jobs[0].extension.manifest.id,"hera");
+    tap(&mut rt,"configure-hera");for _ in 0..30 {rt.frame(1.0/60.0);}
+    tap(&mut rt,"setting-hera-quality/segment0");assert_eq!(rt.state.settings.options["hera/quality"],"cd");
+    assert_eq!(rt.state.jobs[0].option_values["quality"],"hires");assert!(rt.find("data-hera").is_some());
+    tap(&mut rt,"nav-downloads");tap(&mut rt,"retry-1");
+    assert_eq!(rt.state.jobs[0].status,crate::jobs::Status::Queued);assert_eq!(rt.state.jobs[0].extension.manifest.id,"hera");
+    assert_eq!(rt.state.jobs[0].option_values["quality"],"hires");
 }

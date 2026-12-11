@@ -1,4 +1,14 @@
 use super::*;
+
+#[test]
+fn restored_queue_startup_is_an_explicit_saved_setting() {
+    let mut rt = runtime_at(fixtures::settings, (1080.0, 2000.0));
+    assert!(!rt.state.settings.resume_queue_on_start);
+    tap(&mut rt, "queue-startup");
+    assert!(rt.state.settings.resume_queue_on_start);
+    tap(&mut rt, "reset-queue");
+    assert!(!rt.state.settings.resume_queue_on_start);
+}
 use crate::{fixtures, jobs::Status};
 use std::path::PathBuf;
 
@@ -451,7 +461,7 @@ fn undo_toast_restores_cleared_history_and_finished_jobs_and_remove_requires_con
     let mut q = runtime(fixtures::queue);
     let original_jobs = q.state.jobs.len();
     tap(&mut q, "queue-more");
-    tap(&mut q, "queue-actions-item1");
+    tap(&mut q, "queue-actions-item2");
     assert!(q.state.jobs.len() < original_jobs);
     assert!(q.state.undo.is_some());
     q.state.undo_last();
@@ -803,4 +813,21 @@ fn astryx_metrics_preserve_control_geometry_across_presets_and_modes() {
             assert_ne!(choose.state.jobs[0].status, crate::jobs::Status::Choosing);
         }
     }
+}
+
+#[test]
+fn automation_settings_and_close_dialog_keep_the_users_decisions() {
+    let mut rt=runtime_at(fixtures::settings_automation,(1080.0,3000.0));
+    tap(&mut rt,"destination-fallback-deezer");
+    assert_eq!(rt.state.settings.destination_services,["qobuz","tidal"]);
+    tap(&mut rt,"destination-fallback-amazon");
+    assert_eq!(rt.state.settings.destination_services,["qobuz","tidal","amazon"]);
+    tap(&mut rt,"downloader-failover");assert!(!rt.state.settings.downloader_failover);
+    tap(&mut rt,"force-destination");assert!(!rt.state.settings.force_destination);
+    let mut close=runtime(fixtures::queue_close);
+    assert!(close.find("save-exit").is_some());tap(&mut close,"keep-downloading");
+    assert!(close.state.confirm_action.is_none());assert_eq!(close.state.jobs.len(),5);
+    let mut cleanup=runtime(fixtures::queue_cleanup);
+    tap(&mut cleanup,"confirm-clear-unsuccessful");assert_eq!(cleanup.state.jobs.len(),4);
+    cleanup.state.undo_last();assert_eq!(cleanup.state.jobs.len(),5);
 }

@@ -13,6 +13,7 @@ use std::{borrow::Cow, rc::Rc};
 pub fn page(s: &App, k: &'static Kit, overlays: &mut Vec<El>) -> El {
     let active = s.active_jobs();
     let failed_count = s.jobs.iter().filter(|j| matches!(j.status, Status::Failed(_))).count();
+    let interrupted_count = s.jobs.iter().filter(|j| j.status == Status::Interrupted).count();
     let cancelled_count = s.jobs.iter().filter(|j| matches!(j.status, Status::Cancelled)).count();
     let mut actions = Vec::new();
     if active > 1 {
@@ -20,10 +21,10 @@ pub fn page(s: &App, k: &'static Kit, overlays: &mut Vec<El>) -> El {
             s.confirm_action = Some(ConfirmAction::CancelAll);
         }));
     }
-    if failed_count > 0 || cancelled_count > 0 {
-        let label = match (failed_count > 0, cancelled_count > 0) {
-            (true, true) => "Retry Failed & Cancelled",
-            (true, false) => "Retry Failed",
+    if failed_count > 0 || cancelled_count > 0 || interrupted_count > 0 {
+        let label = match (failed_count > 0 || interrupted_count > 0, cancelled_count > 0) {
+            (true, true) => "Retry Unfinished & Cancelled",
+            (true, false) => "Retry Unfinished",
             (false, true) => "Retry Cancelled",
             (false, false) => unreachable!(),
         };
@@ -33,10 +34,20 @@ pub fn page(s: &App, k: &'static Kit, overlays: &mut Vec<El>) -> El {
     }
     let head = widgets::page_title(k, "Downloads", actions);
     let body = if s.jobs.is_empty() { empty(s, k) } else { queue(s, k, failed_count > 0, overlays) };
+    if s.confirm_action == Some(ConfirmAction::ClearUnsuccessful) {
+        let keep = widgets::button(k, "keep-unsuccessful", "Keep Jobs", None, ButtonVariant::Neutral, |s: &mut App| s.confirm_action = None);
+        let clear = widgets::button(k, "confirm-clear-unsuccessful", "Remove Jobs", None, ButtonVariant::Danger, |s: &mut App| { s.confirm_action=None; s.clear_unsuccessful(); });
+        overlays.push(widgets::confirmation_dialog(k,"clear-unsuccessful","Remove unsuccessful jobs?","Failed, cancelled, and interrupted work will be removed from the queue. Downloaded files remain on disk.".into(),"keep-unsuccessful",keep,clear));
+    }
     if s.confirm_action == Some(ConfirmAction::CancelAll) && active > 0 {
         overlays.push(cancel_all_dialog(s, k));
     }
     let mut page = widgets::page("downloads-page").child(head);
+    if let Some(error) = &s.queue_error {
+        let retry = widgets::button(k, "retry-queue-recovery", "Retry Recovery", Some(&icons::REFRESH_CW),
+            ButtonVariant::Neutral, App::retry_queue_recovery).disabled(s.queue_loading);
+        page = page.child(widgets::error_banner(k, "queue-recovery-error".into(), "Queue Recovery", text(error.clone()), Some(retry)));
+    }
     if s.installed.iter().any(|item| item.manifest.requires_update()) {
         let open = widgets::button(k, "open-required-updates", "Go to Extensions", Some(&icons::PUZZLE),
             ButtonVariant::Outline, |s: &mut App| s.page = Page::Extensions);
@@ -56,11 +67,13 @@ fn cancel_all_dialog(s: &App, k: &Kit) -> El {
     let running = s.jobs.iter().filter(|job| job.status == Status::Running).count();
     let queued = s.jobs.iter().filter(|job| job.status == Status::Queued).count();
     let choosing = s.jobs.iter().filter(|job| job.status == Status::Choosing).count();
-    let total = running + queued + choosing;
+    let retrying = s.jobs.iter().filter(|job| job.status == Status::WaitingRetry).count();
+    let total = running + queued + choosing + retrying;
     let mut counts = format!("{running} active, {queued} queued");
     if choosing > 0 {
         counts.push_str(&format!(", {choosing} awaiting a service choice"));
     }
+    if retrying > 0 { counts.push_str(&format!(", {retrying} waiting to retry")); }
     let detail = if total > 0 {
         format!("{total} job{} will be canceled ({counts}).", if total == 1 { "" } else { "s" })
     } else {
@@ -112,7 +125,7 @@ fn composer(s: &App, k: &Kit) -> El {
         }).key("downloads-clear-links");
         field = field.trailing(accessories.child(clear));
     }
-    let can_add = s.importing == 0 && (collection || s.selected().is_some() || s.resolver().is_some() || links.len() > 1);
+    let can_add = s.queue_error.is_none() && s.importing == 0 && (collection || s.host().is_some_and(|host| s.route_download(&host).is_some()) || links.len() > 1);
     let (label, glyph) = if collection {
         ("Browse".to_owned(), &icons::SEARCH)
     } else if links.len() > 1 {
@@ -148,7 +161,12 @@ fn composer(s: &App, k: &Kit) -> El {
         .child(input)
         .child(row().w_full().gap(FLACORA.spacing.section).center_y().justify_end().flex_wrap()
             .children(route(s, k, &links, collection)).child(destination))
-        .children(batch_service_picker(s, k, &links));
+        .children(batch_service_picker(s, k, &links))
+        .children((!s.settings.destination_services.is_empty() && !s.batch_is_manual() && s.batch_service().is_none()).then(|| {
+            let order=s.settings.destination_services.iter().filter_map(|key| crate::services::by_name(key)).map(|service|service.name).collect::<Vec<_>>().join(" → ");
+            text(format!("{}: {order}",if s.settings.force_destination {"Resolve all links"} else {"After resolving"})).key("destination-policy")
+                .font(k.ty.small).color(k.c.text_muted).wrap()
+        }));
     card(k, "composer", body)
 }
 
@@ -165,15 +183,20 @@ fn batch_service_picker(s: &App, k: &Kit, links: &[&str]) -> Option<El> {
         return None;
     }
     let selected = s.batch_service();
-    let total = destinations.len() + 1;
+    let has_saved_policy=!s.settings.destination_services.is_empty();
+    let total = destinations.len() + 1 + usize::from(has_saved_policy);
     let mut picker = widgets::filter_group("batch-services", "Service for Resolved Tracks")
         .child(widgets::filter_button(k, "batch-service-manual".into(), "Choose per Track".into(),
-            selected.is_none(), None, |s: &mut App, _| s.set_batch_service(None)).position_in_set(1, total));
+            selected.is_none() && (!has_saved_policy || s.batch_is_manual()), None, |s: &mut App, _| s.set_batch_service(None)).position_in_set(1, total));
+    if has_saved_policy {
+        picker=picker.child(widgets::filter_button(k,"batch-service-saved".into(),"Use Saved Policy".into(),selected.is_none() && !s.batch_is_manual(),None,
+            |s:&mut App,_|s.use_saved_batch_policy()).position_in_set(2,total));
+    }
     for (idx, service) in destinations.into_iter().enumerate() {
         picker = picker.child(widgets::filter_button(
             k, format!("batch-service-{}", service.key), service.name.into(), selected == Some(service),
             widgets::provider_logo(s, service, FLACORA.artwork.provider_inline), move |s: &mut App, _| s.set_batch_service(Some(service)),
-        ).position_in_set(idx + 2, total));
+        ).position_in_set(idx + 2 + usize::from(has_saved_policy), total));
     }
     Some(row().w_full().flex_wrap().center_y().gap(FLACORA.spacing.inline)
         .child(text("Service for Resolved Tracks").font(k.ty.small_medium).color(k.c.text_muted))
@@ -289,7 +312,10 @@ fn matches_queue_filter(job: &Job, filter: QueueFilter) -> bool {
         QueueFilter::All => true,
         QueueFilter::Active => matches!(job.status, Status::Running | Status::Queued),
         QueueFilter::Choosing => job.status == Status::Choosing,
-        QueueFilter::Failed => matches!(job.status, Status::Failed(_) | Status::Cancelled),
+        QueueFilter::Failed => matches!(job.status, Status::Failed(_)),
+        QueueFilter::Interrupted => job.status == Status::Interrupted,
+        QueueFilter::Cancelled => job.status == Status::Cancelled,
+        QueueFilter::Retrying => job.status == Status::WaitingRetry,
         QueueFilter::Done => job.status == Status::Done,
     }
 }
@@ -299,19 +325,22 @@ fn queue(s: &App, k: &'static Kit, has_failures: bool, overlays: &mut Vec<El>) -
     let queued_count = s.jobs.iter().filter(|j| j.status == Status::Queued).count();
     let choosing_count = s.jobs.iter().filter(|j| j.status == Status::Choosing).count();
     let done_count = s.jobs.iter().filter(|j| j.status == Status::Done).count();
-    let failed_or_cancelled = s.jobs.iter().filter(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)).count();
+    let failed_or_cancelled = s.jobs.iter().filter(|j| matches!(j.status, Status::Failed(_))).count();
+    let interrupted_count = s.jobs.iter().filter(|j| j.status == Status::Interrupted).count();
+    let cancelled_count = s.jobs.iter().filter(|j| j.status == Status::Cancelled).count();
+    let retrying_count = s.jobs.iter().filter(|j| j.status == Status::WaitingRetry).count();
     let active_work = s.jobs.iter().filter(|j| matches!(j.status, Status::Running | Status::Queued)).count();
     let finished = s.jobs.len() - active;
     let mut summary = Vec::new();
     if done_count > 0 && s.jobs.len() > 1 {
         summary.push(format!("{done_count} / {} Done", s.jobs.len()));
     }
-    if active > 0 {
-        summary.push(format!("{active} Active"));
-    }
-    if finished > 0 && (done_count == 0 || s.jobs.len() == 1) {
-        summary.push(format!("{finished} Finished"));
-    }
+    let running_count = s.jobs.iter().filter(|job| job.is_running()).count();
+    if running_count > 0 { summary.push(format!("{running_count} Running")); }
+    if queued_count > 0 { summary.push(format!("{queued_count} Queued")); }
+    if retrying_count > 0 { summary.push(format!("{retrying_count} Retrying")); }
+    let attention = choosing_count + failed_or_cancelled + interrupted_count;
+    if attention > 0 { summary.push(format!("{attention} Need Attention")); }
     let mut queue_left = rune::row()
         .gap(FLACORA.spacing.inline)
         .center_y()
@@ -349,6 +378,9 @@ fn queue(s: &App, k: &'static Kit, has_failures: bool, overlays: &mut Vec<El>) -
         (QueueFilter::Active, "Active", "active", active_work),
         (QueueFilter::Choosing, "Choosing", "choosing", choosing_count),
         (QueueFilter::Failed, "Failed", "failed", failed_or_cancelled),
+        (QueueFilter::Interrupted, "Interrupted", "interrupted", interrupted_count),
+        (QueueFilter::Cancelled, "Cancelled", "cancelled", cancelled_count),
+        (QueueFilter::Retrying, "Retrying", "retrying", retrying_count),
         (QueueFilter::Done, "Done", "done", done_count),
     ];
     let present: Vec<_> = buckets.into_iter().filter(|(_, _, _, n)| *n > 0).collect();
@@ -465,7 +497,7 @@ fn bulk_choose_bar(s: &App, k: &Kit, choosing_count: usize) -> Option<El> {
             .center_y()
             .flex_wrap()
             .child(
-                text(format!("Apply service to {choosing_count} waiting tracks:"))
+                text(format!("Use for these batches ({choosing_count} waiting):"))
                     .font(k.ty.small_medium)
                     .color(k.c.text_strong),
             )
@@ -490,7 +522,10 @@ fn queue_menu(s: &App, k: &Kit, has_failures: bool, overlays: &mut Vec<El>) -> E
             }
         }));
     }
-    menu.item(MenuItem::new("Clear Finished").icon(&icons::X).danger(true).on_select(|s: &mut App| {
+    if s.jobs.iter().any(|job| matches!(job.status, Status::Failed(_) | Status::Cancelled | Status::Interrupted)) {
+        menu = menu.item(MenuItem::new("Remove Unsuccessful").icon(&icons::X).danger(true).on_select(|s: &mut App| { s.queue_menu_open=false; s.confirm_action=Some(ConfirmAction::ClearUnsuccessful); }));
+    }
+    menu.item(MenuItem::new("Clear Completed").icon(&icons::X).danger(true).on_select(|s: &mut App| {
         s.queue_menu_open = false;
         s.clear_finished();
     })).build(k, overlays)
@@ -578,19 +613,58 @@ fn job_card(s: &App, k: &Kit, job: &Job, first_queued_id: Option<u64>) -> El {
             _ if job.extension.manifest.can_write_tags() => "Tagging Failed",
             _ => "Lookup Failed",
         };
-        let retry = widgets::button(k, &format!("retry-{id}"), "Try Again", Some(&icons::REFRESH_CW),
+        let retry = widgets::button(k, &format!("retry-{id}"), if job.options_need_review { "Use Current Settings" } else if job.control.recovery.is_some() { "Retry Saving" } else if crate::resume::available(job,&job.extension.manifest).is_some() { "Resume Transfer" } else { "Try Again" }, Some(&icons::REFRESH_CW),
             ButtonVariant::Neutral, move |s: &mut App| s.retry_job(id));
         body = body.child(widgets::error_banner(k, format!("job-error-{id}"), title, text(reason.clone()), Some(retry)));
+        if job.options_need_review {
+            let extension_id = job.extension.manifest.id.clone();
+            body = body.child(widgets::button(k, &format!("review-options-{id}"), "Review Extension Settings", Some(&icons::SETTINGS),
+                ButtonVariant::Neutral, move |s: &mut App| { s.page = Page::Extensions; s.extension_settings = Some(extension_id.clone()); }));
+        }
+        if let Some(recovery) = &job.control.recovery {
+            let mut recovery_actions = row().gap(FLACORA.spacing.small).center_y().flex_wrap();
+            if job.output != s.settings.output {
+                recovery_actions = recovery_actions.child(widgets::button(k, &format!("save-current-{id}"), "Save to Current Folder", Some(&icons::FOLDER),
+                    ButtonVariant::Neutral, move |s: &mut App| s.retry_saving_to_current_folder(id)));
+            }
+            if let Some(file) = recovery.files.first().cloned() {
+                recovery_actions = recovery_actions.child(widgets::button(k, &format!("show-recovery-{id}"), "Show Downloaded Files", Some(&icons::FOLDER),
+                    ButtonVariant::GhostMuted, move |s: &mut App| s.reveal(&file)));
+            }
+            recovery_actions = recovery_actions.child(widgets::button(k, &format!("restart-transfer-{id}"), "Restart Download", Some(&icons::REFRESH_CW),
+                ButtonVariant::GhostMuted, move |s: &mut App| s.restart_transfer(id)));
+            body = body.child(recovery_actions);
+        } else if job.control.checkpoint.is_some() {
+            body=body.child(widgets::button(k,&format!("restart-transfer-{id}"),"Restart Download",Some(&icons::REFRESH_CW),
+                ButtonVariant::GhostMuted,move |s:&mut App|s.restart_transfer(id)));
+        }
     }
     if job.show_log && !job.log.is_empty() {
         body = body.child(log(k, job));
+    }
+    if job.status == Status::Interrupted {
+        body = body.child(text(if crate::resume::available(job,&job.extension.manifest).is_some() {"The previous run was interrupted. An extension checkpoint is available to resume."} else {"The previous run was interrupted. This extension restarts the transfer when retried."})
+            .font(k.ty.small).color(k.c.text_muted).wrap());
+    }
+    if job.status == Status::WaitingRetry {
+        let reason = job.control.failure.as_ref().map(|failure| failure.message.as_str()).unwrap_or("Temporary failure");
+        body = body.child(text(format!("{reason} · Attempt {} of {}", job.control.auto_attempts, s.settings.retry_limit))
+            .font(k.ty.small).color(k.c.text_muted).wrap());
     }
     card(k, format!("job-{id}"), body)
 }
 
 fn download_progress(k: &Kit, job: &Job) -> El {
     let label = job.stage.as_deref().map_or_else(|| "Working".into(), title_case_label);
-    crate::astryx::progress(k, format!("progress-{}", job.id), label, job.progress)
+    let mut body=col().gap(FLACORA.spacing.label).child(crate::astryx::progress(k, format!("progress-{}", job.id), label, job.progress));
+    if let Some(transfer)=&job.control.transfer {
+        let mib=|bytes:u64| format!("{:.1} MiB", bytes as f64/1_048_576.0);
+        let mut detail=vec![transfer.total.map_or_else(|| mib(transfer.bytes), |total| format!("{} / {}",mib(transfer.bytes),mib(total)))];
+        if let Some(speed)=transfer.speed { detail.push(format!("{}/s",mib(speed))); }
+        if let Some(eta)=transfer.eta { detail.push(format!("{}m {:02}s left",eta/60,eta%60)); }
+        body=body.child(text(detail.join(" · ")).key(format!("transfer-{}",job.id)).font(k.ty.text_xsmall).color(k.c.text_muted));
+    }
+    body
 }
 
 /// One button per service the resolver found.
@@ -627,6 +701,8 @@ fn choices(s: &App, k: &Kit, job: &Job) -> El {
     skip.extend(job.service.map(|s| s.name));
     let others: Vec<&str> = job.links.iter().map(|(service, _)| service.as_str()).filter(|s| !skip.contains(s)).collect();
     let heading = match job.batch_service {
+        _ if job.control.ambiguous => "The resolver reported conflicting recordings. Review the track and choose a service.".into(),
+        None if !job.control.destinations.is_empty() => "Your allowed destinations are unavailable. Choose another service for this track.".into(),
         Some(service) if s.importing > 0 && job.choices.iter().any(|choice| choice.service == service) =>
             format!("Waiting for installation before using {}.", service.name),
         Some(service) => format!("{} is unavailable for this track. Choose a service.", service.name),
@@ -648,6 +724,10 @@ fn choices(s: &App, k: &Kit, job: &Job) -> El {
                 .child(text(heading).key(format!("choices-heading-{id}")).font(k.ty.small_medium).color(k.c.text_strong).wrap().shrink()),
         )
         .child(buttons);
+    if job.choices.is_empty() {
+        panel = panel.child(widgets::button(k, &format!("choose-install-{id}"), "Review Extensions", Some(&icons::PUZZLE),
+            ButtonVariant::Neutral, |s: &mut App| s.page = Page::Extensions));
+    }
     if !others.is_empty() {
         panel = panel.child(
             text(format!("Also on {} (no installed extension downloads from there)", others.join(", ")))
@@ -660,6 +740,10 @@ fn choices(s: &App, k: &Kit, job: &Job) -> El {
 }
 
 fn status(k: &Kit, job: &Job) -> El {
+    if job.status == Status::WaitingRetry {
+        let remaining = job.control.retry_at.unwrap_or_default().saturating_sub(crate::jobs::now());
+        return status_badge(k, &icons::CLOCK, &format!("Retry in {remaining}s"), Some(k.c.warning)).key(format!("status-{}", job.id));
+    }
     let (glyph, label, colors) = match &job.status {
         Status::Queued => (&icons::CLOCK, "Waiting", None),
         Status::Choosing => (&icons::CHEVRONS_UP_DOWN, "Choose a Service", Some(k.c.info)),
@@ -675,6 +759,8 @@ fn status(k: &Kit, job: &Job) -> El {
         Status::Done => (&icons::CIRCLE_CHECK, "Saved", Some(k.c.success)),
         Status::Failed(_) => (&icons::CIRCLE_X, "Failed", Some(k.c.danger)),
         Status::Cancelled => (&icons::CIRCLE_X, "Cancelled", None),
+        Status::Interrupted => (&icons::PAUSE, "Interrupted", Some(k.c.warning)),
+        Status::WaitingRetry => unreachable!(),
     };
     status_badge(k, glyph, label, colors).key(format!("status-{}", job.id))
 }
@@ -699,12 +785,12 @@ fn actions(k: &Kit, job: &Job, first_queued_id: Option<u64>) -> El {
             }
         }
         Status::Failed(_) => {}
-        Status::Cancelled => {
-            actions = actions.child(widgets::icon_button(k, &format!("retry-{id}"), &icons::REFRESH_CW, "Try Again", move |s: &mut App| {
+        Status::Cancelled | Status::Interrupted => {
+            actions = actions.child(widgets::icon_button(k, &format!("retry-{id}"), &icons::REFRESH_CW, if crate::resume::available(job,&job.extension.manifest).is_some() { "Resume Transfer" } else { "Restart Attempt" }, move |s: &mut App| {
                 s.retry_job(id)
             }));
         }
-        Status::Queued | Status::Running | Status::Choosing => {
+        Status::Queued | Status::Running | Status::Choosing | Status::WaitingRetry => {
             if job.status == Status::Queued && first_queued_id.is_some_and(|first| first != id) {
                 actions = actions.child(widgets::icon_button(k, &format!("move-top-{id}"), &icons::ARROW_UP, "Move to Top", move |s: &mut App| {
                     s.move_job_to_top(id)

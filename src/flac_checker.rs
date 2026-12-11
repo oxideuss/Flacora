@@ -14,6 +14,11 @@ use symphonia_bundle_flac::FlacReader;
 use symphonia_core::{formats::FormatReader, io::MediaSourceStream, units::Timestamp};
 
 pub const EXTENSIONS: &[&str] = &["flac"];
+
+pub fn verify_complete(path: &Path) -> Result<(), String> {
+    let fft = FftPlanner::new().plan_fft_forward(WINDOW);
+    check(path, fft, false, &AtomicBool::new(false)).map(|_| ())
+}
 mod spectrogram;
 use spectrogram::Capture;
 pub use spectrogram::{SPECTROGRAM_BANDS, SPECTROGRAM_FLOOR_DB, Spectrogram};

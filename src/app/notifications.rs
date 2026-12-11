@@ -132,6 +132,7 @@ impl App {
             Some(UndoAction::FinishedJobs(jobs)) => {
                 self.jobs.extend(jobs);
                 self.jobs.sort_by_key(|j| j.id);
+                self.checkpoint_queue();
             }
             None => {}
         }

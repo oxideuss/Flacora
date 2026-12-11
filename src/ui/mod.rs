@@ -87,6 +87,19 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.drop_over && !empty_extensions {
         overlays.push(drop_overlay(k));
     }
+    if s.confirm_action == Some(crate::app::ConfirmAction::Exit) {
+        let keep = widgets::button(k, "keep-downloading", "Keep App Open", None, crate::astryx::ButtonVariant::Neutral, |s: &mut App| s.confirm_action = None);
+        let save = crate::astryx::Button::new("Save and Exit").variant(crate::astryx::ButtonVariant::Submit)
+            .on_press_tx(|s: &mut App, tx: &mut rune::Tx| {
+                if s.link.is_none() { s.confirm_action = None; return; }
+                match s.save_queue_before_exit() {
+                    Ok(()) => tx.close_window(),
+                    Err(error) => s.error(format!("Could not save the queue: {error}")),
+                }
+            }).action().build(k).key("save-exit");
+        overlays.push(widgets::confirmation_dialog(k, "exit", "Save queue and exit?",
+            "Unfinished work will stay in the queue. Transfers stop when the app exits; extensions without checkpoint support restart their transfer when retried.".into(), "keep-downloading", keep, save));
+    }
     crate::astryx::root(base, overlays)
 }
 

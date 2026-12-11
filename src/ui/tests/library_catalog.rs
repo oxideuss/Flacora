@@ -85,6 +85,23 @@ fn download_progress_follows_astryx_and_switches_between_reported_stages() {
 }
 
 #[test]
+fn downloader_progress_uses_the_installed_name_and_keeps_its_actions() {
+    let mut rt = runtime(fixtures::downloader_names);
+    assert!(rt.elements().iter().any(|el| el.key.as_deref() == Some("progress-1")
+        && el.label.as_deref() == Some("Verifying with Hera")));
+    assert!(!rt.elements().iter().any(|el| el.text.as_deref().is_some_and(|text| text.contains("hera.example"))));
+    tap(&mut rt, "log-1");
+    assert!(rt.find("log-view-1").is_some());
+    tap(&mut rt, "log-1");
+    assert!(rt.find("log-view-1").is_none());
+    rt.state.jobs[0].status = Status::Failed("Hera could not prepare this track".into());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.elements().iter().any(|el| el.text.as_deref() == Some("Hera could not prepare this track")));
+    assert!(rt.find("retry-1").is_some());
+}
+
+#[test]
 fn destructive_buttons_use_the_danger_palette() {
     let danger = theme::kit(ThemePreset::Neutral, true).c.danger;
     for (scene, key, filled) in [
@@ -103,6 +120,30 @@ fn destructive_buttons_use_the_danger_palette() {
         let icon = elements.iter().find(|el| el.parent == Some(index) && el.key.as_deref() == Some("icon")).unwrap();
         assert_eq!(icon.text_color, Some(danger.fg), "{key}");
     }
+}
+
+#[test]
+fn recovered_jobs_can_restart_and_completed_cleanup_keeps_unsuccessful_work() {
+    let mut rt = runtime(fixtures::queue_recovered);
+    assert!(rt.find("status-1").is_some());
+    assert!(rt.elements().iter().any(|el| el.text.as_deref() == Some("Interrupted") || el.label.as_deref() == Some("Interrupted")));
+    tap(&mut rt, "retry-1");
+    assert_eq!(rt.state.jobs[0].status, Status::Queued);
+    assert!(rt.state.queue_paused);
+    rt.state.clear_finished();
+    assert!(rt.state.jobs.iter().any(|job| matches!(job.status, Status::Failed(_))));
+    assert!(rt.state.jobs.iter().all(|job| job.status != Status::Done));
+    tap(&mut rt, "toggle-pause");
+    assert!(!rt.state.queue_paused);
+}
+
+#[test]
+fn waiting_retries_can_be_cancelled_without_restarting_when_the_timer_expires() {
+    let mut rt = runtime(fixtures::queue_retrying);
+    assert!(rt.find("queue-filter-retrying").is_some());
+    tap(&mut rt, "cancel-1");
+    rt.state.promote_due_retries(crate::jobs::now()+60);
+    assert_eq!(rt.state.jobs[0].status, Status::Cancelled);
 }
 
 #[test]
@@ -613,3 +654,31 @@ fn library_batch_selection_status_filters_and_export_work() {
     assert_eq!(rt2.state.history.len(), 4);
 }
 
+
+#[test]
+fn manual_batch_override_and_ambiguous_choices_require_explicit_user_actions() {
+    let mut rt=runtime(fixtures::downloads_batch_policy);
+    assert!(rt.find("batch-service-saved").is_some());
+    tap(&mut rt,"batch-service-manual");
+    assert!(rt.state.batch_is_manual());
+    tap(&mut rt,"download");
+    assert_eq!(rt.state.jobs.len(),2);
+    assert!(rt.state.jobs.iter().all(|job|job.control.destinations.is_empty()));
+    let mut choice=runtime(fixtures::choose_ambiguous);
+    assert!(choice.elements().iter().any(|el|el.text.as_deref().is_some_and(|text|text.contains("conflicting recordings"))));
+    tap(&mut choice,"choose-1-0");
+    assert_eq!(choice.state.jobs[0].status,Status::Queued);
+}
+
+#[test]
+fn completed_audio_recovery_changes_destination_without_requesting_a_transfer() {
+    let mut rt=runtime(fixtures::queue_save_recovery);
+    let recovery=rt.state.jobs[0].control.recovery.as_ref().unwrap().files.clone();
+    tap(&mut rt,"save-current-1");
+    assert_eq!(rt.state.jobs[0].output,rt.state.settings.output);
+    assert_eq!(rt.state.jobs[0].control.recovery.as_ref().unwrap().files,recovery);
+    assert!(matches!(rt.state.jobs[0].status,Status::Failed(_)),"fixtures have no process runner");
+    tap(&mut rt,"restart-transfer-1");
+    assert!(rt.state.jobs[0].control.recovery.is_none());
+    assert_eq!(rt.state.jobs[0].status,Status::Queued);
+}

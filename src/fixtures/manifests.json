@@ -114,11 +114,13 @@
         "choices": [
           {
             "value": "cd",
-            "label": "CD"
+            "label": "CD",
+            "audio_quality": "cd"
           },
           {
             "value": "best",
-            "label": "Highest Available"
+            "label": "Highest Available",
+            "audio_quality": "best"
           }
         ],
         "args": [
@@ -281,7 +283,8 @@
     },
     "browser": true,
     "requires": [],
-    "status_url": "https://status.apollo.example/health"
+    "status_url": "https://status.apollo.example/health",
+    "audio_quality": "cd"
   },
   {
     "id": "lrc-red",
@@ -387,7 +390,8 @@
       "ATHENA_HOME": "{data}"
     },
     "browser": true,
-    "requires": []
+    "requires": [],
+    "audio_quality": "cd"
   },
   {
     "id": "lyricsplus",
@@ -463,7 +467,8 @@
       "{output}"
     ],
     "browser": true,
-    "status_url": "https://status.poseidon.example/health"
+    "status_url": "https://status.poseidon.example/health",
+    "audio_quality": "cd"
   },
   {
     "id": "musicbrainz",
@@ -619,11 +624,13 @@
         "choices": [
           {
             "value": "lossless",
-            "label": "Lossless 16-bit"
+            "label": "Lossless 16-bit",
+            "audio_quality": "cd"
           },
           {
             "value": "hires",
-            "label": "Hi-Res 24-bit"
+            "label": "Hi-Res 24-bit",
+            "audio_quality": "hires"
           }
         ],
         "args": [
@@ -638,11 +645,13 @@
         "choices": [
           {
             "value": "off",
-            "label": "Off"
+            "label": "Off",
+            "allow_lower_quality": false
           },
           {
             "value": "cd",
-            "label": "Allow CD FLAC"
+            "label": "Allow CD FLAC",
+            "allow_lower_quality": true
           }
         ],
         "args": [
@@ -916,6 +925,214 @@
     "catalog_only": true,
     "hosts": [
       "music.youtube.com"
+    ]
+  },
+  {
+    "id": "hades",
+    "name": "Hades",
+    "version": "1.0.5",
+    "package_format": 3,
+    "audio_quality": "cd",
+    "description": "hades.example",
+    "services": [
+      "Deezer"
+    ],
+    "hosts": [
+      "deezer.com",
+      "deezer.page.link"
+    ],
+    "executable": {
+      "windows-x64": "hades.exe",
+      "linux-x64": "hades",
+      "linux-arm64": "hades",
+      "macos-arm64": "hades",
+      "macos-x64": "hades"
+    },
+    "args": [
+      "{url}",
+      "--output",
+      "{output}"
+    ],
+    "requires": [],
+    "env": {}
+  },
+  {
+    "id": "ares",
+    "name": "Ares",
+    "version": "1.0.5",
+    "package_format": 3,
+    "audio_quality": "cd",
+    "description": "ares.example",
+    "services": [
+      "Deezer"
+    ],
+    "hosts": [
+      "deezer.com",
+      "deezer.page.link"
+    ],
+    "executable": {
+      "windows-x64": "ares.exe",
+      "linux-x64": "ares",
+      "linux-arm64": "ares",
+      "macos-arm64": "ares",
+      "macos-x64": "ares"
+    },
+    "args": [
+      "{url}",
+      "--output",
+      "{output}"
+    ],
+    "requires": [],
+    "env": {}
+  },
+  {
+    "id": "artemis",
+    "name": "Artemis",
+    "version": "1.0.6",
+    "package_format": 3,
+    "description": "artemis.example",
+    "services": [
+      "Qobuz"
+    ],
+    "hosts": [
+      "qobuz.com"
+    ],
+    "executable": {
+      "windows-x64": "artemis.exe",
+      "linux-x64": "artemis",
+      "linux-arm64": "artemis",
+      "macos-arm64": "artemis",
+      "macos-x64": "artemis"
+    },
+    "args": [
+      "{url}",
+      "--output",
+      "{output}"
+    ],
+    "options": [
+      {
+        "key": "quality",
+        "label": "FLAC Quality",
+        "default": "cd",
+        "choices": [
+          {
+            "value": "cd",
+            "label": "CD 16-bit",
+            "audio_quality": "cd"
+          },
+          {
+            "value": "hires",
+            "label": "Hi-Res",
+            "audio_quality": "hires"
+          }
+        ],
+        "args": [
+          "--quality",
+          "{value}"
+        ]
+      }
+    ],
+    "requires": [],
+    "env": {}
+  },
+  {
+    "id": "triton",
+    "name": "Triton",
+    "version": "1.0.5",
+    "package_format": 3,
+    "audio_quality": "cd",
+    "description": "triton.example",
+    "services": [
+      "Tidal"
+    ],
+    "hosts": [
+      "tidal.com"
+    ],
+    "executable": {
+      "windows-x64": "triton.exe",
+      "linux-x64": "triton",
+      "linux-arm64": "triton",
+      "macos-arm64": "triton",
+      "macos-x64": "triton"
+    },
+    "args": [
+      "{url}",
+      "--output",
+      "{output}"
+    ],
+    "requires": [
+      "ffmpeg"
+    ],
+    "env": {}
+  },
+  {
+    "id": "hera",
+    "name": "Hera",
+    "version": "1.0.5",
+    "package_format": 3,
+    "quality_by_service": {
+      "Amazon Music": "best"
+    },
+    "description": "hera.example",
+    "services": [
+      "Qobuz",
+      "Tidal",
+      "Deezer",
+      "Amazon Music"
+    ],
+    "hosts": [
+      "qobuz.com",
+      "tidal.com",
+      "deezer.com",
+      "music.amazon.com",
+      "music.amazon.co.uk",
+      "music.amazon.de",
+      "music.amazon.co.jp"
+    ],
+    "executable": {
+      "windows-x64": "hera.exe",
+      "linux-x64": "hera",
+      "linux-arm64": "hera",
+      "macos-arm64": "hera",
+      "macos-x64": "hera"
+    },
+    "args": [
+      "{url}",
+      "--output",
+      "{output}"
+    ],
+    "status": [
+      "--status"
+    ],
+    "options": [
+      {
+        "key": "quality",
+        "label": "FLAC Quality",
+        "default": "cd",
+        "choices": [
+          {
+            "value": "cd",
+            "label": "CD 16-bit",
+            "audio_quality": "cd"
+          },
+          {
+            "value": "hires",
+            "label": "Hi-Res",
+            "audio_quality": "hires"
+          }
+        ],
+        "args": [
+          "--quality",
+          "{value}"
+        ]
+      }
+    ],
+    "env": {
+      "HERA_HOME": "{data}"
+    },
+    "browser": true,
+    "requires": [
+      "ffmpeg"
     ]
   }
 ]

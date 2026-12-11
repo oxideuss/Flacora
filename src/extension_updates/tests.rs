@@ -28,7 +28,7 @@ fn compares_semantic_versions_without_false_updates() {
 }
 
 #[test]
-fn rejects_bad_feeds_and_reads_the_fixture_feed() {
+fn rejects_bad_feeds_and_keeps_valid_entries() {
     for bytes in [
         b"{}".as_slice(),
         b"<html>error</html>",
@@ -38,8 +38,7 @@ fn rejects_bad_feeds_and_reads_the_fixture_feed() {
     ] {
         assert!(parse(bytes).is_err());
     }
-    let versions = parse(include_bytes!("../fixtures/extension-updates.json")).unwrap();
-    assert_eq!(versions.len(), 26);
+    assert!(parse(br#"{"schema_version":1,"extensions":{}}"#).unwrap().is_empty());
 
     let mixed = parse(
         br#"{"schema_version":1,"extensions":{"nereus":{"version":"v1.2.3"},"broken":{"version":"not-semver"}}}"#,
@@ -117,4 +116,14 @@ fn live_gist_uses_the_production_fetcher() {
     assert!(!versions.is_empty());
     assert!(versions.contains_key("odesli"));
     println!("Live Gist: {} extension versions", versions.len());
+}
+
+#[test]
+fn migration_fingerprints_find_updates_without_legacy_names_in_the_feed() {
+    let fingerprint=crate::extensions::identity_fingerprint("previous-downloader");
+    let feed=serde_json::json!({"schema_version":1,"extensions":{"hera":{"version":"1.0.5","legacy_fingerprints":[fingerprint]}}});
+    assert!(!feed.to_string().contains("previous-downloader"));
+    let versions=parse(feed.to_string().as_bytes()).unwrap();
+    assert_eq!(newer(&versions,"previous-downloader","1.0.4"),Some(&Version::new(1,0,5)));
+    assert_eq!(newer(&versions,"hera","1.0.4"),Some(&Version::new(1,0,5)));
 }

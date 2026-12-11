@@ -10,7 +10,7 @@
 //! exit code 0 means success.
 
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
 pub const MIN_PACKAGE_FORMAT: u32 = 3;
@@ -21,13 +21,21 @@ pub const METADATA_LOGOS: [(&str, &[u8]); 1] = [
     ("musicbrainz", include_bytes!("../assets/extensions/musicbrainz.png")),
 ];
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Choice {
     pub value: String,
     pub label: String,
+    #[serde(default)]
+    pub audio_quality: Option<AudioQuality>,
+    #[serde(default)]
+    pub allow_lower_quality: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioQuality { Cd, Hires, Best }
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ExtOption {
     pub key: String,
     pub label: String,
@@ -49,7 +57,7 @@ impl ExtOption {
 }
 
 /// What an extension does with a link.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     /// Downloads it.
@@ -76,7 +84,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StatusResponse {
     Health,
@@ -84,10 +92,18 @@ pub enum StatusResponse {
 }
 
 /// `extension.json` at the root of an extension zip.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Manifest {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub legacy_fingerprints: Vec<String>,
+    #[serde(default)]
+    pub legacy_name_fingerprints: Vec<String>,
+    #[serde(default)]
+    pub audio_quality: Option<AudioQuality>,
+    #[serde(default)]
+    pub quality_by_service: BTreeMap<String, AudioQuality>,
     pub version: String,
     /// Packages without the current format need to be replaced before use.
     #[serde(default)]
@@ -106,6 +122,9 @@ pub struct Manifest {
     /// Executable path inside the extension folder, per platform key.
     pub executable: BTreeMap<String, String>,
     pub args: Vec<String>,
+    /// Extra literal arguments for an opaque checkpoint; {checkpoint} must be its own argument.
+    #[serde(default)]
+    pub resume_args: Vec<String>,
     /// Runs catalog commands independently of a local FLAC lookup.
     #[serde(default)]
     pub catalog: bool,
@@ -137,6 +156,28 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    pub fn replaces(&self, identity: &str) -> bool {
+        identity != self.id && self.legacy_fingerprints.contains(&identity_fingerprint(identity))
+    }
+
+    pub fn renames_label(&self, label: &str) -> bool {
+        self.replaces(label) || self.legacy_name_fingerprints.contains(&identity_fingerprint(label))
+    }
+
+    pub fn requested_audio_quality(&self, picks: &[usize], service: Option<&str>) -> (Option<AudioQuality>, bool) {
+        let mut quality = self.audio_quality;
+        let mut lower = false;
+        for (index, option) in self.options.iter().enumerate() {
+            if let Some(choice) = option.choices.get(picks.get(index).copied().unwrap_or_else(|| option.default_index())) {
+                if choice.audio_quality.is_some() { quality = choice.audio_quality; }
+                lower |= choice.allow_lower_quality;
+            }
+        }
+        if let Some(fixed) = service.and_then(|service| self.quality_by_service.iter().find(|(key, _)| key.eq_ignore_ascii_case(service)).map(|(_, quality)| quality)) {
+            quality = Some(*fixed);
+        }
+        (quality, lower)
+    }
     pub fn requires_update(&self) -> bool {
         self.package_format < MIN_PACKAGE_FORMAT
     }
@@ -191,9 +232,15 @@ pub fn web_replacement(old_id: &str) -> Option<&'static str> {
     WEB_RENAMES.iter().find(|(old, _)| *old == old_id).map(|(_, new)| *new)
 }
 
+pub fn identity_fingerprint(identity: &str) -> String {
+    use sha2::{Digest,Sha256};
+    format!("{:x}",Sha256::digest(identity.trim().to_ascii_lowercase().as_bytes()))
+}
+
 pub fn parse_manifest(json: &str) -> Result<Manifest, String> {
     let mut manifest: Manifest = serde_json::from_str(json).map_err(|e| format!("Invalid extension.json: {e}"))?;
     valid_id(&manifest.id)?;
+    if manifest.legacy_fingerprints.iter().chain(&manifest.legacy_name_fingerprints).any(|value| value.len()!=64 || !value.bytes().all(|byte|byte.is_ascii_hexdigit())) { return Err("Invalid extension migration fingerprint".into()); }
     if !manifest.kind.is_lookup() && manifest.hosts.is_empty() {
         return Err("extension.json lists no hosts".into());
     }
@@ -209,6 +256,7 @@ pub fn parse_manifest(json: &str) -> Result<Manifest, String> {
     if manifest.status_url.as_deref().is_some_and(|url| https_status_url(url).is_none()) {
         return Err("extension.json status_url must be an HTTPS URL without credentials or a fragment".into());
     }
+    for fingerprint in manifest.legacy_fingerprints.iter_mut().chain(&mut manifest.legacy_name_fingerprints) {fingerprint.make_ascii_lowercase();}
     let input = if manifest.kind.is_lookup() { "{file}" } else { "{url}" };
     if !manifest.catalog_only && !manifest.args.iter().any(|arg| arg.contains(input)) {
         return Err(format!("extension.json args never pass {input}"));

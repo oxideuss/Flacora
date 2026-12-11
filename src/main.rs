@@ -15,9 +15,13 @@ mod astryx;
 use astryx::icons;
 mod jobs;
 mod library;
+mod migration;
 mod output;
 mod package_picker;
 mod protocol;
+mod queue;
+mod recovery;
+mod resume;
 mod runner;
 mod services;
 mod store;
@@ -26,6 +30,8 @@ mod ui;
 mod updates;
 #[cfg(windows)]
 mod window;
+mod workflow;
+mod destination;
 
 use app::App;
 use rune::{AppSpec, Chord, ChordKey, ChordMod};
@@ -53,7 +59,8 @@ fn setup(s: &mut App, waker: rune::Waker) {
 fn poll(s: &mut App, clock: f64, tx: &mut rune::Tx) -> bool {
     let received = s.drain_with(clock, tx);
     let checked = s.flac_checker.poll();
-    s.tick_notifications(clock, tx) || received || checked
+    let workflow_changed = s.poll_workflow(clock, tx);
+    s.tick_notifications(clock, tx) || received || checked || workflow_changed
 }
 
 pub(crate) fn on_key(s: &mut App, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
@@ -171,6 +178,17 @@ pub(crate) fn on_key(s: &mut App, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> boo
     }
 }
 
+pub(crate) fn close_request(s: &mut App, _: &mut rune::Tx) -> rune::CloseResponse {
+    if s.active_jobs() > 0 || s.queue_error.is_some() {
+        s.confirm_action = Some(app::ConfirmAction::Exit);
+        rune::CloseResponse::Defer
+    } else if s.link.is_some() && let Err(error)=s.save_queue_before_exit() {
+        s.queue_error=Some(error);
+        s.confirm_action=Some(app::ConfirmAction::Exit);
+        rune::CloseResponse::Defer
+    } else { rune::CloseResponse::Close }
+}
+
 fn main() {
     rune::prewarm_gpu();
     let _ = rune::set_app_icon(LOGO);
@@ -188,7 +206,17 @@ fn main() {
             ("queue-actions", fixtures::queue_actions),
             ("queue-cancel-confirmation", fixtures::queue_cancel_confirmation),
             ("queue-indeterminate", fixtures::queue_indeterminate),
+            ("downloader-names", fixtures::downloader_names),
+            ("queue-recovered", fixtures::queue_recovered),
+            ("queue-recovery-error", fixtures::queue_recovery_error),
+            ("queue-retrying", fixtures::queue_retrying),
+            ("queue-save-recovery", fixtures::queue_save_recovery),
+            ("queue-close", fixtures::queue_close),
+            ("queue-cleanup", fixtures::queue_cleanup),
+            ("settings-automation", fixtures::settings_automation),
             ("choose", fixtures::choose),
+            ("choose-ambiguous", fixtures::choose_ambiguous),
+            ("downloads-batch-policy", fixtures::downloads_batch_policy),
             ("resolvers", fixtures::resolvers),
             ("light", fixtures::light),
             ("missing", fixtures::missing),
@@ -214,6 +242,7 @@ fn main() {
             ("catalog-missing-extension", fixtures::catalog_missing_extension),
             ("lookup-queue", fixtures::lookup_queue),
             ("extensions", fixtures::extensions_page),
+            ("extension-identity-migration", fixtures::extension_identity_migration),
             ("required-extension-updates", fixtures::required_extension_updates_list),
             ("downloads-required-extension-updates", fixtures::required_extension_updates),
             ("extension-badges", fixtures::extension_badges),
@@ -262,6 +291,7 @@ fn main() {
     let app_handle = app.handle();
     let ready_handle = app.handle();
     let app = app
+        .on_close_request(close_request)
         .on_window(move |handle| {
             #[cfg(windows)]
             window::center(handle);

@@ -443,9 +443,9 @@ fn queue_cards_offer_the_actions_their_state_allows() {
     tap(&mut rt, "cancel-2");
     assert_eq!(rt.state.jobs[1].status, Status::Cancelled);
     tap(&mut rt, "queue-more");
-    tap(&mut rt, "queue-actions-item1");
+    tap(&mut rt, "queue-actions-item2");
     let left: Vec<u64> = rt.state.jobs.iter().map(|j| j.id).collect();
-    assert_eq!(left, [1, 3], "the running and the waiting job stay");
+    assert_eq!(left, [1, 2, 3, 5], "only completed work is cleared");
 }
 
 #[test]

@@ -21,3 +21,7 @@ Optional flags: `--platform <name>`, `--out <folder>`, `--skip-build`.
 ## GitHub Actions
 
 Run [`.github/workflows/build.yml`](../.github/workflows/build.yml) manually from **Actions → Run workflow** to build all five targets (`windows-x64`, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64`) and create a draft GitHub Release (`v<version>`) with all five assets attached.
+
+Windows resources embed Astryx and Figtree notices directly from the vendored
+`src/astryx/shared/assets/` directory. The application-specific Lucide notice remains in
+`assets/lucide.LICENSE`. Keep those notices when changing assets or packaging.

@@ -65,8 +65,13 @@ impl App {
     }
 
     pub fn set_batch_service(&mut self, service: Option<&'static Service>) {
+        self.batch_manual = service.is_none().then(||self.url.text.clone());
         self.batch_destination = service.map(|service| (self.url.text.clone(), service));
     }
+
+    pub fn batch_is_manual(&self) -> bool { self.batch_manual.as_deref()==Some(self.url.text.as_str()) }
+
+    pub fn use_saved_batch_policy(&mut self) { self.batch_destination=None; self.batch_manual=None; }
 
     /// Installed downloaders that accept links on `host`, best first, regardless of status.
     pub fn installed_downloaders_for(&self, host: &str) -> Vec<&Installed> {
@@ -241,6 +246,34 @@ impl App {
         }
     }
 
+    pub fn set_resume_queue_on_start(&mut self, enabled: bool) {
+        self.settings.resume_queue_on_start = enabled;
+        self.save_settings();
+    }
+
+    pub fn set_resolver_failover(&mut self, enabled: bool) {
+        self.settings.resolver_failover = enabled;
+        self.save_settings();
+    }
+
+    pub fn set_retry_limit(&mut self, limit: usize) {
+        self.settings.retry_limit = limit.clamp(1, 5) as u8;
+        self.save_settings();
+    }
+
+    pub fn reset_queue_settings(&mut self) {
+        let defaults = store::Settings::default();
+        self.settings.max_concurrent_jobs = defaults.max_concurrent_jobs;
+        self.settings.resume_queue_on_start = defaults.resume_queue_on_start;
+        self.settings.resolver_failover = defaults.resolver_failover;
+        self.settings.downloader_failover = defaults.downloader_failover;
+        self.settings.retry_limit = defaults.retry_limit;
+        self.settings.job_timeout_seconds = defaults.job_timeout_seconds;
+        self.settings.destination_services.clear();
+        self.settings.force_destination = false;
+        self.save_settings();
+    }
+
     pub fn recheck_app_update(&mut self) {
         if self.checking_app_update || self.link.is_none() {
             return;
@@ -278,7 +311,7 @@ impl App {
         }
     }
 
-    pub(super) fn save_settings(&mut self) {
+    pub(crate) fn save_settings(&mut self) {
         if self.link.is_none() {
             return;
         }
@@ -443,7 +476,7 @@ impl App {
         let mut in_use = self.removing.clone();
         in_use.extend(self.installed.iter().filter(|i| self.status_command_running(i)).map(|i| i.manifest.id.clone()));
         in_use.extend(self.catalog.active_extension().map(str::to_owned));
-        in_use.extend(self.jobs.iter().filter(|j| !j.is_finished()).map(|j| j.extension.manifest.id.clone()));
+        in_use.extend(self.jobs.iter().filter(|j| j.is_running()).map(|j| j.extension.manifest.id.clone()));
         let paths = self.paths.clone();
         self.background(move || {
             let result = store::install_file(&paths, &file, |id| !in_use.contains(id)).map(Box::new);
@@ -452,6 +485,10 @@ impl App {
     }
 
     pub fn wait_for_import(&mut self) -> bool {
+        if self.queue_error.is_some() {
+            self.warn("Recover the saved queue before starting new work.");
+            return true;
+        }
         if self.importing == 0 {
             return false;
         }

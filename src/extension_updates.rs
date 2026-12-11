@@ -27,6 +27,8 @@ struct Feed {
 #[derive(Deserialize)]
 struct Entry {
     version: String,
+    #[serde(default)]
+    legacy_fingerprints: Vec<String>,
 }
 
 pub fn check() -> Result<Versions, String> {
@@ -74,7 +76,10 @@ pub fn parse(bytes: &[u8]) -> Result<Versions, String> {
         let trimmed = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
         match Version::parse(trimmed) {
             Ok(version) => {
-                versions.insert(id, version);
+                versions.insert(id, version.clone());
+                for fingerprint in entry.legacy_fingerprints {
+                    if fingerprint.len()==64 && fingerprint.bytes().all(|byte|byte.is_ascii_hexdigit()) {versions.insert(format!("sha256:{}",fingerprint.to_ascii_lowercase()),version.clone());}
+                }
             }
             Err(_) => {
                 first_error.get_or_insert_with(|| format!("Invalid version for extension {id}."));
@@ -90,7 +95,7 @@ pub fn parse(bytes: &[u8]) -> Result<Versions, String> {
 }
 
 pub fn newer<'a>(versions: &'a Versions, id: &str, installed: &str) -> Option<&'a Version> {
-    let latest = versions.get(id)?;
+    let latest = versions.get(id).or_else(||versions.get(&format!("sha256:{}",crate::extensions::identity_fingerprint(id))))?;
     let raw = installed.trim();
     let installed = Version::parse(raw.strip_prefix(['v', 'V']).unwrap_or(raw)).ok()?;
     latest.cmp_precedence(&installed).is_gt().then_some(latest)

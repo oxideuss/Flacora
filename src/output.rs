@@ -92,9 +92,6 @@ pub struct TrackNames {
 
 impl Layout {
     pub fn staging(self, output: &Path) -> io::Result<Option<TempDir>> {
-        if self == Self::default() {
-            return Ok(None);
-        }
         let output = std::path::absolute(output)?;
         fs::create_dir_all(&output)?;
         tempfile::Builder::new()
@@ -103,6 +100,20 @@ impl Layout {
             .map(Some)
     }
 
+    pub fn recover_place(self, staging: &Path, source_output: &Path, output: &Path, files: &[String], names: TrackNames) -> Result<Vec<String>, String> {
+        let staging = staging.canonicalize().map_err(|error| error.to_string())?;
+        let base = source_output.canonicalize().map_err(|error| error.to_string())?;
+        if staging.parent() != Some(base.as_path()) || !staging.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".flacora-")) {
+            return Err("The recovery folder is not an owned download staging folder".into());
+        }
+        fs::create_dir_all(output).map_err(|error| error.to_string())?;
+        let files = self.publish(&staging, output, files, names).map_err(|error| error.to_string())?;
+        // The canonical parent and owned prefix were checked before recursive cleanup.
+        let _ = fs::remove_dir_all(&staging);
+        Ok(files.into_iter().map(|path| crate::runner::strip_win_verbatim(&path).to_string_lossy().into_owned()).collect())
+    }
+
+    #[cfg(test)]
     pub fn place(
         self,
         staging: TempDir,

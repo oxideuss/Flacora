@@ -5,13 +5,14 @@ use crate::{
     app::{App, Msg, Page},
     extensions::{self, Fill, Kind},
     library::{self, Entry},
-    output::{Layout, TrackNames},
+    output::Layout,
     protocol::{self, Event},
     runner::{self, JobEvent, JobHandle},
     services::{self, Service},
     store::{Installed, Settings},
 };
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -20,7 +21,7 @@ use std::{
 /// Log lines kept per job.
 const LOG_LIMIT: usize = 400;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Status {
     Queued,
     Running,
@@ -29,6 +30,8 @@ pub enum Status {
     Done,
     Failed(String),
     Cancelled,
+    Interrupted,
+    WaitingRetry,
 }
 
 /// A service a resolver found the track on, with the downloader that would take it.
@@ -42,6 +45,8 @@ pub struct Choice {
 
 pub struct Job {
     pub id: u64,
+    pub original_url: String,
+    pub batch_id: u64,
     pub url: String,
     /// A downloaded FLAC passed to a lyrics or metadata extension.
     pub lookup_file: Option<PathBuf>,
@@ -49,6 +54,9 @@ pub struct Job {
     pub extension: Installed,
     /// Option choice per option of `extension`, fixed when the job was added.
     pub picks: Vec<usize>,
+    pub option_values: BTreeMap<String, String>,
+    pub options_need_review: bool,
+    pub control: crate::workflow::Control,
     pub output: PathBuf,
     pub layout: Layout,
     pub auto_tag: bool,
@@ -92,13 +100,20 @@ impl Drop for Job {
 }
 
 impl Job {
-    fn queued(id: u64, url: String, service: Option<&'static Service>, extension: Installed, picks: Vec<usize>, settings: &Settings) -> Self {
+    pub(crate) fn queued(id: u64, url: String, service: Option<&'static Service>, extension: Installed, picks: Vec<usize>, settings: &Settings) -> Self {
+        let option_values = option_values(&extension.manifest, &picks);
+        let (quality, allow_lower_quality) = extension.manifest.requested_audio_quality(&picks, service.map(|service| service.name));
         Self {
             id,
+            original_url: url.clone(),
+            batch_id: id,
             url,
             service,
             extension,
             picks,
+            option_values,
+            options_need_review: false,
+            control: crate::workflow::Control { destinations: settings.destination_services.clone(), quality, allow_lower_quality, ..crate::workflow::Control::default() },
             output: settings.output.clone(),
             layout: settings.layout,
             auto_tag: settings.auto_tag,
@@ -131,13 +146,31 @@ impl Job {
     }
 
     pub fn is_finished(&self) -> bool {
-        matches!(self.status, Status::Done | Status::Failed(_) | Status::Cancelled)
+        matches!(self.status, Status::Done | Status::Failed(_) | Status::Cancelled | Status::Interrupted)
     }
 
     /// The main saved audio file.
     pub fn main_file(&self) -> Option<&str> {
         self.saved.iter().find(|f| library::is_audio_file(f)).or(self.saved.first()).map(String::as_str)
     }
+}
+
+pub(crate) fn option_values(manifest: &extensions::Manifest, picks: &[usize]) -> BTreeMap<String, String> {
+    manifest.options.iter().enumerate().filter_map(|(index, option)| {
+        let choice = option.choices.get(picks.get(index).copied().unwrap_or_else(|| option.default_index()))?;
+        Some((option.key.clone(), choice.value.clone()))
+    }).collect()
+}
+
+pub(crate) fn align_options(manifest: &extensions::Manifest, values: &BTreeMap<String, String>) -> Result<Vec<usize>, String> {
+    for (key, value) in values {
+        if !manifest.options.iter().any(|option| option.key == *key && option.choices.iter().any(|choice| choice.value == *value)) {
+            return Err("The extension's options changed. Review its settings before retrying.".into());
+        }
+    }
+    Ok(manifest.options.iter().map(|option| values.get(&option.key)
+        .and_then(|value| option.choices.iter().position(|choice| choice.value == *value))
+        .unwrap_or_else(|| option.default_index())).collect())
 }
 
 /// Validates saved file paths reported by an extension. When `enforce_containment` is true
@@ -207,10 +240,22 @@ fn job_line(job: &mut Job, line: String) -> Option<String> {
             }
             return cover.filter(|_| job.cover.is_none());
         }
+        Some(Event::Checkpoint(token)) => crate::resume::accept(job,token),
+        Some(Event::Recording(recording)) if job.extension.manifest.kind == Kind::Resolver => {
+            job.control.ambiguous |= recording.ambiguous || job.control.recording.isrc.as_ref().zip(recording.isrc.as_ref()).is_some_and(|(previous,new)| previous != new);
+            if recording.isrc.is_some() { job.control.recording.isrc = recording.isrc; }
+            if recording.duration_ms.is_some() { job.control.recording.duration_ms = recording.duration_ms; }
+        }
+        Some(Event::Recording(_)) => {}
+        Some(Event::Transfer(transfer)) => {
+            if let Some(total) = transfer.total { job.progress=Some((transfer.bytes as f64/total as f64).clamp(0.0,1.0) as f32); }
+            job.control.transfer=Some(transfer);
+        }
         Some(Event::Quality(text)) => job.quality = Some(text),
         Some(Event::Stage(text)) => {
             job.stage = Some(text);
             job.progress = None;
+            job.control.transfer = None;
         }
         Some(Event::Progress(value)) => job.progress = Some(value),
         Some(Event::Saved(path)) => {
@@ -220,6 +265,7 @@ fn job_line(job: &mut Job, line: String) -> Option<String> {
         }
         Some(Event::Links(links)) => job.links = links,
         Some(Event::Services(_)) => {}
+        Some(Event::Error(failure)) => job.control.failure = Some(failure),
         None if line.starts_with(protocol::PREFIX) => {}
         None if job.extension.manifest.kind == Kind::Resolver
             && line.split_once(':').is_some_and(|(name, url)| {
@@ -259,21 +305,26 @@ impl App {
         if let [url] = links.as_slice() && crate::catalog::is_catalog_url(url) {
             self.url.clear();
             self.batch_destination = None;
+            self.batch_manual = None;
             self.open_catalog(url.clone(), false);
             return;
         }
         let mut unsupported = Vec::new();
         let mut outdated = false;
+        let mut duplicates = 0;
         let mut added = 0;
+        let batch_id = self.next_job;
         let batch_service = (links.len() > 1).then(|| self.batch_service()).flatten();
+        let batch_manual = links.len()>1 && self.batch_is_manual();
         for url in links {
+            if self.active_download_duplicate(&url) { duplicates += 1; continue; }
             if crate::catalog::is_catalog_url(&url) {
                 self.warn("Open a catalog link on its own to choose tracks from it.");
                 continue;
             }
             let host = extensions::url_host(&url).unwrap_or_default();
             // A downloader takes the link; otherwise a resolver finds it elsewhere first.
-            let Some(extension) = self.selected_for(&host).or_else(|| self.resolver_for(&host)).cloned() else {
+            let Some(extension) = self.route_download(&host).cloned() else {
                 if self.route_needs_update(&host) {
                     outdated = true;
                 } else {
@@ -285,8 +336,10 @@ impl App {
             let id = self.next_job;
             self.next_job += 1;
             let mut job = Job::queued(id, url, self.detect_service(&host), extension, picks, &self.settings);
+            job.batch_id = batch_id;
             if job.extension.manifest.kind == Kind::Resolver {
                 job.batch_service = batch_service;
+                if batch_manual {job.control.destinations.clear();}
             }
             self.jobs.push(job);
             added += 1;
@@ -294,7 +347,9 @@ impl App {
         if added > 0 {
             self.url.clear();
             self.batch_destination = None;
+            self.batch_manual = None;
         }
+        if duplicates > 0 { self.warn(format!("Skipped {duplicates} track link(s) already in the queue.")); }
         if !unsupported.is_empty() {
             unsupported.dedup();
             self.warn(format!("No installed extension handles {}.", unsupported.join(", ")));
@@ -376,6 +431,7 @@ impl App {
 
     /// Quickly queues a single track from Catalog without leaving the Catalog page.
     pub fn quick_queue_catalog_track(&mut self, url: String, title: String) {
+        if self.active_download_duplicate(&url) { self.warn("This track is already in the queue."); return; }
         if self.wait_for_import() {
             return;
         }
@@ -383,7 +439,7 @@ impl App {
             self.warn("Invalid track link.");
             return;
         };
-        let Some(extension) = self.selected_for(&host).or_else(|| self.resolver_for(&host)).cloned() else {
+        let Some(extension) = self.route_download(&host).cloned() else {
             self.warn(format!("No installed extension handles {host}."));
             return;
         };
@@ -436,11 +492,15 @@ impl App {
     /// Starts queued jobs up to `max_concurrent_jobs`, keeping browser-backed extensions serialized
     /// against both running browser jobs and active browser status checks.
     pub fn pump(&mut self) {
-        if self.queue_paused || self.importing > 0 || self.link.is_none() {
+        self.promote_due_retries(now());
+        self.checkpoint_queue();
+        if self.queue_paused || self.queue_error.is_some() || self.queue_saving || self.importing > 0 || self.link.is_none() {
             return;
         }
         let limit = self.settings.max_concurrent_jobs.clamp(1, 4);
         loop {
+            self.checkpoint_queue();
+            if self.queue_saving { return; }
             let running = self.jobs.iter().filter(|j| j.is_running()).count();
             if running >= limit {
                 return;
@@ -451,7 +511,7 @@ impl App {
                 });
             let mut next_index = None;
             for (index, job) in self.jobs.iter().enumerate() {
-                if job.status != Status::Queued {
+                if job.status != Status::Queued || self.provider_cooling_down(&job.extension.manifest.id) {
                     continue;
                 }
                 let id = &job.extension.manifest.id;
@@ -481,24 +541,30 @@ impl App {
                 self.jobs[index].status = Status::Failed(format!("{name} has no build for this computer"));
                 continue;
             };
-            // Re-align saved option picks with the live installed manifest (in case it updated before retry).
-            let aligned_picks: Vec<usize> = live
-                .manifest
-                .options
-                .iter()
-                .enumerate()
-                .map(|(idx, option)| {
-                    self.jobs[index]
-                        .picks
-                        .get(idx)
-                        .copied()
-                        .filter(|&choice| choice < option.choices.len())
-                        .unwrap_or_else(|| self.pick_index(&live.manifest.id, option))
-                })
-                .collect();
+            if self.jobs[index].option_values.is_empty() {
+                self.jobs[index].option_values = option_values(&self.jobs[index].extension.manifest, &self.jobs[index].picks);
+            }
+            let aligned_picks = match align_options(&live.manifest, &self.jobs[index].option_values) {
+                Ok(picks) => picks,
+                Err(error) => {
+                    self.jobs[index].options_need_review = true;
+                    self.jobs[index].status = Status::Failed(error);
+                    continue;
+                }
+            };
             self.jobs[index].extension = live;
             self.jobs[index].picks = aligned_picks;
+            if self.jobs[index].control.quality.is_none() {
+                let (quality, lower) = self.jobs[index].extension.manifest.requested_audio_quality(&self.jobs[index].picks, self.jobs[index].service.map(|service| service.name));
+                self.jobs[index].control.quality = quality;
+                self.jobs[index].control.allow_lower_quality = lower;
+            }
 
+            let point=crate::resume::available(&self.jobs[index],&self.jobs[index].extension.manifest);
+            if self.jobs[index].control.checkpoint.is_some() && point.is_none() {
+                self.jobs[index].control.checkpoint=None;
+                self.jobs[index].log.push("The previous checkpoint is unavailable or incompatible; this attempt restarts the transfer".into());
+            }
             let job = &self.jobs[index];
             let manifest = job.extension.manifest.clone();
             let (data, browser) = (self.paths.data(&manifest.id), self.paths.browser());
@@ -522,11 +588,12 @@ impl App {
             let msg_send = link.sender();
             let handle = JobHandle::detached();
             let job = &mut self.jobs[index];
+            crate::workflow::begin_attempt(job);
             job.status = Status::Running;
             job.stage = Some("Starting".into());
             job.handle = Some(handle.clone());
             std::thread::spawn(move || {
-                let staging = if manifest.kind == Kind::Downloader {
+                let staging = if manifest.kind == Kind::Downloader && point.is_none() {
                     match layout.staging(&output_dir) {
                         Ok(staging) => staging,
                         Err(error) => {
@@ -542,7 +609,7 @@ impl App {
                 };
                 let output_text = staging
                     .as_ref()
-                    .map_or(output_dir.as_path(), |dir| dir.path())
+                    .map_or_else(|| point.as_ref().map_or(output_dir.as_path(), |point| point.directory.as_path()), |dir| dir.path())
                     .to_string_lossy()
                     .into_owned();
                 if let Some(staging) = staging {
@@ -564,9 +631,11 @@ impl App {
                 if let Some(key) = resolver_source {
                     env.push((key, "1".into()));
                 }
+                let mut args=extensions::command_args(&manifest,&fill,&picks);
+                if let Some(point)=point { args.extend(crate::resume::args(&manifest,&point)); }
                 let spec = runner::Spec {
                     program,
-                    args: extensions::command_args(&manifest, &fill, &picks),
+                    args,
                     env,
                     cwd: data,
                 };
@@ -611,43 +680,46 @@ impl App {
                     ),
                     Err(e) => Status::Failed(e),
                 };
-                let staging = job.staging.take();
+                if job.control.timed_out && !cancelled {
+                    job.status = Status::Failed(job.control.failure.as_ref().map(|failure| failure.message.clone()).unwrap_or_else(|| "The extension timed out".into()));
+                }
+                if job.status == Status::Cancelled {
+                    crate::workflow::finish_attempt(job, "cancelled", None);
+                    job.control.retry_at = None;
+                } else if job.status == Status::Done {
+                    crate::workflow::finish_attempt(job, "succeeded", None);
+                    job.control.failure = None;
+                }
+                let mut staging = job.staging.take();
+                if job.control.checkpoint.is_some() && let Some(directory)=staging.take() { let _=directory.keep(); }
+                let checkpoint_directory=job.control.checkpoint.as_ref().map(|point|point.directory.clone());
                 if job.saved.is_empty() && !job.fallback_saved.is_empty() {
                     job.saved = std::mem::take(&mut job.fallback_saved);
                 } else {
                     job.fallback_saved.clear();
                 }
                 let enforce_containment = self.link.is_some();
+                if enforce_containment && job.extension.manifest.kind == Kind::Downloader && job.status != Status::Done && !job.saved.is_empty() {
+                    job.control.recovery = Some(crate::recovery::SavedOutput {
+                        directory: staging.take().map(tempfile::TempDir::keep).or_else(||checkpoint_directory.clone()), source_output: job.output.clone(), files: job.saved.clone(),
+                    });
+                }
                 if job.status == Status::Done {
                     match (job.extension.manifest.kind, staging) {
                         (Kind::Resolver, _) => self.offer_choices(job_id),
                         _ if job.saved.is_empty() => {
                             job.status = Status::Failed("The extension did not report a saved file".into());
                         }
-                        (Kind::Downloader, Some(staging)) => {
-                            let layout = job.layout;
-                            let output = job.output.clone();
-                            let files = std::mem::take(&mut job.saved);
-                            let names = TrackNames { title: job.title.clone(), artist: job.artist.clone(), album: job.album.clone() };
-                            job.status = Status::Running;
-                            job.stage = Some("Organizing Download".into());
-                            self.background(move || Msg::DownloadPlaced(job_id, layout.place(staging, &output, &files, names)));
-                            return;
-                        }
-                        (Kind::Downloader, None) => {
+                        (Kind::Downloader, staging) => {
                             if enforce_containment {
-                                let output = job.output.clone();
-                                let files = std::mem::take(&mut job.saved);
-                                job.status = Status::Running;
-                                job.stage = Some("Verifying Download".into());
-                                self.background(move || Msg::JobValidated(job_id, validate_saved_files(Some(&output), &files, true)));
+                                job.control.recovery = Some(crate::recovery::SavedOutput {
+                                    directory: staging.map(tempfile::TempDir::keep).or(checkpoint_directory), source_output: job.output.clone(), files: job.saved.clone(),
+                                });
+                                self.recover_completed_output(job_id);
                                 return;
                             }
                             match validate_saved_files(Some(&job.output), &job.saved, false) {
-                                Ok(valid) => {
-                                    job.saved = valid;
-                                    self.record(job_id);
-                                }
+                                Ok(valid) => { job.saved = valid; self.record(job_id); }
                                 Err(error) => job.status = Status::Failed(error),
                             }
                         }
@@ -685,6 +757,11 @@ impl App {
                             }
                         }
                     }
+                }
+                if let Status::Failed(message) = &self.jobs[index].status {
+                    let failure = self.jobs[index].control.failure.clone()
+                        .unwrap_or_else(|| crate::protocol::Failure::new("unknown", message.clone()));
+                    self.handle_job_failure(index, failure);
                 }
                 self.refresh_tools_if_missing();
                 self.pump();
@@ -779,13 +856,11 @@ impl App {
         job.stage = None;
         if cancelled {
             job.status = Status::Cancelled;
-            if let Ok(files) = result && !files.is_empty() {
-                self.background_opt(move || {
-                    for path in files {
-                        let _ = std::fs::remove_file(path);
-                    }
-                    None
-                });
+            if let Ok(files)=result && !files.is_empty() {
+                job.saved=files.clone();
+                job.control.checkpoint=None;
+                job.control.recovery=Some(crate::recovery::SavedOutput{directory:None,source_output:job.output.clone(),files});
+                job.log.push("Saving finished after cancellation; completed audio is retained without adding it to Library".into());
             }
             self.refresh_tools_if_missing();
             self.pump();
@@ -795,10 +870,18 @@ impl App {
         match result {
             Ok(files) => {
                 job.saved = files;
+                job.control.recovery = None;
+                job.control.checkpoint = None;
+                job.control.failure = None;
                 job.status = Status::Done;
                 self.record(job_id);
             }
-            Err(error) => job.status = Status::Failed(error),
+            Err(error) => {
+                if job.control.failure.as_ref().is_none_or(|failure| failure.message != error) {
+                    job.control.failure = Some(crate::protocol::Failure::new("storage", error.clone()));
+                }
+                job.status = Status::Failed(error);
+            },
         }
         self.refresh_tools_if_missing();
         self.pump();
@@ -806,10 +889,9 @@ impl App {
     }
 
     /// Offers downloadable results, applying a service already chosen for the batch if available.
-    fn offer_choices(&mut self, job_id: u64) {
-        let Some(index) = self.jobs.iter().position(|j| j.id == job_id) else { return };
+    pub(crate) fn download_choices(&self, links: &[(String, String)]) -> Vec<Choice> {
         let mut choices: Vec<(usize, usize, Choice)> = Vec::new();
-        for (_, url) in &self.jobs[index].links {
+        for (_, url) in links {
             let Some(host) = extensions::url_host(url) else { continue };
             let (Some(downloader), Some(service)) = (self.selected_for(&host), self.detect_service(&host)) else { continue };
             if choices.iter().any(|(_, _, c)| c.service.key == service.key) {
@@ -825,6 +907,13 @@ impl App {
             choices.push((extensions::rank(&downloader.manifest), service_rank, choice));
         }
         choices.sort_by_key(|(rank, service, _)| (*rank, *service));
+        choices.into_iter().map(|(_, _, choice)| choice).collect()
+    }
+
+    fn offer_choices(&mut self, job_id: u64) {
+        let Some(index) = self.jobs.iter().position(|j| j.id == job_id) else { return };
+        let choices = self.download_choices(&self.jobs[index].links);
+        let has_downloader = self.installed.iter().any(|item| item.manifest.kind == Kind::Downloader && !item.manifest.requires_update());
         let resolver = self.jobs[index].extension.manifest.name.clone();
         let job = &mut self.jobs[index];
         if choices.is_empty() {
@@ -834,9 +923,12 @@ impl App {
             } else {
                 format!("Found on {}, but no installed extension downloads from there", found.join(", "))
             });
+            if let Status::Failed(message) = &job.status {
+                job.control.failure = Some(crate::protocol::Failure::new(if has_downloader { "no_usable_links" } else { "missing_extension" }, message.clone()));
+            }
             return;
         }
-        job.choices = choices.into_iter().map(|(_, _, c)| c).collect();
+        job.choices = choices;
         job.status = Status::Choosing;
         if self.importing == 0 {
             self.apply_batch_service(index);
@@ -845,7 +937,7 @@ impl App {
 
     pub(crate) fn apply_waiting_batch_services(&mut self) {
         let waiting: Vec<_> = self.jobs.iter()
-            .filter(|job| job.status == Status::Choosing && job.batch_service.is_some())
+            .filter(|job| job.status == Status::Choosing && (job.batch_service.is_some() || !job.control.destinations.is_empty()))
             .map(|job| job.id).collect();
         if waiting.is_empty() {
             return;
@@ -858,11 +950,14 @@ impl App {
 
     fn apply_batch_service(&mut self, index: usize) {
         let job = &self.jobs[index];
-        let Some(service) = job.batch_service else { return };
-        let Some(choice) = job.choices.iter().find(|choice| choice.service == service) else { return };
-        let Some(downloader) = extensions::url_host(&choice.url)
-            .and_then(|host| self.selected_for(&host)).cloned() else { return };
-        self.queue_resolved_job(index, service, choice.url.clone(), downloader);
+        if job.control.ambiguous { return; }
+        let services: Vec<_> = job.batch_service.into_iter().chain(job.control.destinations.iter().filter_map(|key| crate::services::by_name(key))).collect();
+        for service in services {
+            let Some(choice) = job.choices.iter().find(|choice| choice.service == service) else { continue };
+            let Some(downloader) = extensions::url_host(&choice.url).and_then(|host| self.selected_for(&host)).cloned() else { continue };
+            self.queue_resolved_job(index, service, choice.url.clone(), downloader);
+            return;
+        }
     }
 
     /// Hands a job waiting for a choice to the downloader of `choice` and queues it.
@@ -882,15 +977,22 @@ impl App {
     }
 
     fn queue_resolved_job(&mut self, index: usize, service: &'static Service, url: String, downloader: Installed) {
-        let picks = downloader.manifest.options.iter().map(|o| self.pick_index(&downloader.manifest.id, o)).collect();
+        let picks: Vec<usize> = downloader.manifest.options.iter().map(|o| self.pick_index(&downloader.manifest.id, o)).collect();
         let job = &mut self.jobs[index];
         let resolver = job.extension.manifest.name.clone();
         job.log.push(format!("{resolver}: chose {}, downloading with {}", service.name, downloader.manifest.name));
         job.resolved = Some((resolver, job.service));
         job.service = Some(service);
         job.url = url;
+        crate::workflow::reset_budget(job);
+        job.option_values = option_values(&downloader.manifest, &picks);
         job.picks = picks;
         job.extension = downloader;
+        if job.control.quality.is_none() {
+            let (quality, lower) = job.extension.manifest.requested_audio_quality(&job.picks, Some(service.name));
+            job.control.quality = quality;
+            job.control.allow_lower_quality = lower;
+        }
         job.choices.clear();
         job.status = Status::Queued;
     }
@@ -898,6 +1000,10 @@ impl App {
     /// Adds a finished job to the history and finds its cover when it has none yet.
     fn record(&mut self, job_id: u64) {
         let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) else { return };
+        if let Some(entry) = self.history.iter().find(|entry| job.main_file().is_some_and(|file| entry.files.iter().any(|existing| existing == file))) {
+            job.finished = Some(entry.date);
+            return;
+        }
         let date = now();
         job.finished = Some(date);
         let fallback_title = job.main_file().and_then(|f| PathBuf::from(f).file_stem().map(|s| s.to_string_lossy().into_owned()));
@@ -982,12 +1088,14 @@ impl App {
                     handle.cancel();
                 }
             }
-            Status::Queued | Status::Choosing => {
+            Status::Queued | Status::Choosing | Status::WaitingRetry => {
+                job.control.retry_at = None;
                 job.choices.clear();
                 job.status = Status::Cancelled;
             }
             _ => {}
         }
+        self.checkpoint_queue();
     }
 
     pub fn retry_job(&mut self, job_id: u64) {
@@ -995,6 +1103,20 @@ impl App {
             return;
         }
         let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id && j.is_finished()) else { return };
+        if job.options_need_review
+            && let Some(live) = self.installed.iter().find(|item| item.manifest.id == job.extension.manifest.id) {
+                job.picks = live.manifest.options.iter().map(|option| self.settings.options.get(&format!("{}/{}", live.manifest.id, option.key))
+                    .and_then(|value| option.choices.iter().position(|choice| choice.value == *value)).unwrap_or_else(|| option.default_index())).collect();
+                job.option_values = option_values(&live.manifest, &job.picks);
+                let (quality, lower) = live.manifest.requested_audio_quality(&job.picks, job.service.map(|service| service.name));
+                job.control.quality = quality;
+                job.control.allow_lower_quality = lower;
+                job.options_need_review = false;
+        }
+        if job.control.recovery.is_some() {
+            self.recover_completed_output(job_id);
+            return;
+        }
         reset_job_for_retry(job);
         self.pump();
     }
@@ -1006,11 +1128,20 @@ impl App {
             let job = self.jobs.remove(pos);
             self.jobs.insert(first_queued, job);
         }
+        self.checkpoint_queue();
     }
 
     pub fn choose_all_with_service(&mut self, service: &'static Service) {
         if self.wait_for_import() {
             return;
+        }
+        let batches: Vec<u64> = self.jobs.iter().filter(|job| job.status == Status::Choosing).map(|job| job.batch_id).collect();
+        for job in &mut self.jobs {
+            if batches.contains(&job.batch_id) && job.extension.manifest.kind == Kind::Resolver
+                && matches!(job.status, Status::Queued | Status::Running | Status::Choosing | Status::WaitingRetry | Status::Interrupted) {
+                job.batch_service = Some(service);
+                job.control.destinations.clear();
+            }
         }
         let targets: Vec<(u64, usize)> = self
             .jobs
@@ -1036,13 +1167,14 @@ impl App {
 
     pub fn remove_job(&mut self, job_id: u64) {
         self.jobs.retain(|j| j.id != job_id || j.is_running());
+        self.checkpoint_queue();
     }
 
     pub fn clear_finished(&mut self) {
         let mut kept = Vec::with_capacity(self.jobs.len());
         let mut removed = Vec::new();
         for job in self.jobs.drain(..) {
-            if job.is_finished() {
+            if job.status == Status::Done {
                 removed.push(job);
             } else {
                 kept.push(job);
@@ -1052,17 +1184,29 @@ impl App {
         if !removed.is_empty() {
             let count = removed.len();
             self.success_undo(
-                format!("Cleared {count} finished job{}", if count == 1 { "" } else { "s" }),
+                format!("Cleared {count} completed job{}", if count == 1 { "" } else { "s" }),
                 crate::app::UndoAction::FinishedJobs(removed),
             );
         }
+        self.checkpoint_queue();
+    }
+
+    pub fn clear_unsuccessful(&mut self) {
+        let mut kept = Vec::new();
+        let mut removed = Vec::new();
+        for job in self.jobs.drain(..) {
+            if matches!(job.status, Status::Failed(_) | Status::Cancelled | Status::Interrupted) { removed.push(job); } else { kept.push(job); }
+        }
+        self.jobs = kept;
+        if !removed.is_empty() { self.success_undo(format!("Removed {} unsuccessful jobs", removed.len()), crate::app::UndoAction::FinishedJobs(removed)); }
+        self.checkpoint_queue();
     }
 
     pub fn cancel_all_jobs(&mut self) {
         let ids: Vec<u64> = self
             .jobs
             .iter()
-            .filter(|j| matches!(j.status, Status::Queued | Status::Running | Status::Choosing))
+            .filter(|j| matches!(j.status, Status::Queued | Status::Running | Status::Choosing | Status::WaitingRetry))
             .map(|j| j.id)
             .collect();
         for id in ids {
@@ -1074,16 +1218,9 @@ impl App {
         if self.wait_for_import() {
             return;
         }
-        let mut retried = false;
-        for job in &mut self.jobs {
-            if matches!(job.status, Status::Failed(_) | Status::Cancelled) {
-                reset_job_for_retry(job);
-                retried = true;
-            }
-        }
-        if retried {
-            self.pump();
-        }
+        let ids: Vec<u64> = self.jobs.iter().filter(|job| matches!(job.status, Status::Failed(_) | Status::Cancelled | Status::Interrupted)
+            && !job.options_need_review).map(|job| job.id).collect();
+        for id in ids { self.retry_job(id); }
     }
 
     pub fn toggle_log(&mut self, job_id: u64) {
@@ -1095,27 +1232,32 @@ impl App {
     pub fn toggle_queue_pause(&mut self) {
         self.queue_paused = !self.queue_paused;
         if !self.queue_paused {
+            for job in &mut self.jobs {
+                if job.status == Status::Interrupted && job.control.recovery.is_none() { reset_job_for_retry(job); }
+            }
             self.pump();
         }
+        self.checkpoint_queue();
     }
 
     pub fn failed_urls(&self) -> Vec<String> {
         self.jobs
             .iter()
             .filter(|j| matches!(j.status, Status::Failed(_)))
-            .map(|j| j.url.clone())
+            .map(|j| j.original_url.clone())
             .collect()
     }
 
     pub fn active_jobs(&self) -> usize {
-        self.jobs.iter().filter(|j| matches!(j.status, Status::Queued | Status::Running | Status::Choosing)).count()
+        self.jobs.iter().filter(|j| matches!(j.status, Status::Queued | Status::Running | Status::Choosing | Status::WaitingRetry)).count()
     }
 }
 
-fn reset_job_for_retry(job: &mut Job) {
+pub(crate) fn reset_job_for_retry(job: &mut Job) {
+    crate::workflow::reset_budget(job);
     job.status = Status::Queued;
     job.cancelling = false;
-    job.log.clear();
+    job.log.push("Retry requested; starting a new attempt".into());
     job.saved.clear();
     job.fallback_saved.clear();
     job.links.clear();
@@ -1125,10 +1267,5 @@ fn reset_job_for_retry(job: &mut Job) {
     job.stage = None;
     job.finished = None;
     job.quality = None;
-    if job.lookup_file.is_none() {
-        job.title = None;
-        job.artist = None;
-        job.album = None;
-        job.cover = None;
-    }
+
 }

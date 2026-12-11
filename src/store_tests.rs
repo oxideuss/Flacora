@@ -390,3 +390,46 @@ fn installed_browser_prefers_newest_version() {
     }
     assert_eq!(installed_browser(&paths.browser()), Some("145.0.7632.159.7".into()));
 }
+
+#[test]
+fn renamed_packages_replace_idle_installs_and_preserve_data_without_duplicate_folders() {
+    let (_guard,paths)=temp_root("identity-migration");
+    let mut previous=crate::fixtures::manifest_json("hera").clone();previous["id"]="previous-downloader".into();previous["name"]="Previous Downloader".into();
+    let old=package_with_manifest(&paths.root,"previous",&previous.to_string(),true);install_file(&paths,&old,|_|true).unwrap();
+    fs::create_dir_all(paths.data("previous-downloader")).unwrap();fs::write(paths.data("previous-downloader").join("session.json"),b"retained-session").unwrap();
+    let mut current=crate::fixtures::manifest_json("hera").clone();current["legacy_fingerprints"]=serde_json::json!([extensions::identity_fingerprint("previous-downloader")]);
+    let invalid=package_with_manifest(&paths.root,"incomplete",&current.to_string(),false);
+    assert!(install_file(&paths,&invalid,|_|true).is_err());assert!(paths.extension("previous-downloader").exists());
+    let updated=package_with_manifest(&paths.root,"hera",&current.to_string(),true);
+    assert!(install_file(&paths,&updated,|id|id!="previous-downloader").is_err());assert!(paths.data("previous-downloader").exists());
+    let installed=install_file(&paths,&updated,|_|true).unwrap();
+    assert_eq!(installed.manifest.id,"hera");assert_eq!(load_installed(&paths).len(),1);
+    assert!(!paths.extension("previous-downloader").exists());assert!(!paths.data("previous-downloader").exists());
+    assert_eq!(fs::read(paths.data("hera").join("session.json")).unwrap(),b"retained-session");
+    assert!(install_file(&paths,&old,|_|true).unwrap_err().contains("Use the installed Hera"));
+    assert_eq!(fs::read_dir(paths.extensions()).unwrap().count(),1);
+}
+
+#[test]
+fn data_conflicts_are_preserved_and_an_uncommitted_migration_rolls_back() {
+    let (_guard,paths)=temp_root("migration-rollback");
+    let mut manifest=crate::fixtures::manifest("hera");manifest.legacy_fingerprints=vec![extensions::identity_fingerprint("previous-downloader")];
+    for id in ["previous-downloader","hera"] {fs::create_dir_all(paths.data(id)).unwrap();fs::write(paths.data(id).join("session.json"),id).unwrap();}
+    fs::create_dir_all(paths.extensions()).unwrap();
+    {let _migration=crate::migration::InstallMigration::stage(&paths,&manifest).unwrap();assert!(!paths.data("previous-downloader").exists());}
+    assert!(paths.data("previous-downloader").exists());
+    crate::migration::InstallMigration::stage(&paths,&manifest).unwrap().commit();
+    assert!(!paths.data("previous-downloader").exists());assert_eq!(fs::read_to_string(paths.data("hera").join("session.json")).unwrap(),"hera");
+    let recovered=fs::read_dir(paths.data("hera")).unwrap().flatten().find(|entry|entry.file_name().to_string_lossy().starts_with("recovered-")).unwrap();
+    assert_eq!(fs::read_to_string(recovered.path().join("session.json")).unwrap(),"previous-downloader");
+}
+
+#[test]
+fn previous_display_names_do_not_claim_an_unrelated_installation_id() {
+    let (_guard,paths)=temp_root("migration-labels");
+    let mut existing=crate::fixtures::manifest_json("hera").clone();existing["id"]="other-downloader".into();
+    let other=package_with_manifest(&paths.root,"other",&existing.to_string(),true);install_file(&paths,&other,|_|true).unwrap();
+    let mut current=crate::fixtures::manifest_json("hera").clone();current["legacy_name_fingerprints"]=serde_json::json!([extensions::identity_fingerprint("Other-Downloader")]);
+    let replacement=package_with_manifest(&paths.root,"replacement",&current.to_string(),true);install_file(&paths,&replacement,|_|true).unwrap();
+    assert!(paths.extension("other-downloader").exists());assert!(paths.extension("hera").exists());assert_eq!(load_installed(&paths).len(),2);
+}

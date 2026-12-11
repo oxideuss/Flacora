@@ -72,10 +72,15 @@ pub fn job(app: &mut App, extension: &str, url: &str, status: Status) -> u64 {
     let extension = app.installed.iter().find(|i| i.manifest.id == extension).cloned().unwrap_or_else(|| installed(extension));
     app.jobs.push(Job {
         id,
+        original_url: url.into(),
+        batch_id: id,
         url: url.into(),
         lookup_file: None,
         service: app.detect_service(&host),
         picks: extension.manifest.options.iter().map(|o| o.default_index()).collect(),
+        option_values: extension.manifest.options.iter().filter_map(|option| option.choices.get(option.default_index()).map(|choice| (option.key.clone(), choice.value.clone()))).collect(),
+        options_need_review: false,
+        control: crate::workflow::Control::default(),
         extension,
         output: app.settings.output.clone(),
         layout: app.settings.layout,
@@ -146,6 +151,7 @@ pub fn queue(s: &mut App) {
     if let Some(job) = s.jobs.iter_mut().find(|j| j.id == running) {
         job.stage = Some("Downloading audio".into());
         job.progress = Some(0.62);
+        job.control.transfer=Some(crate::protocol::Transfer {bytes:16_000_000,total:Some(25_800_000),speed:Some(2_200_000),eta:Some(4)});
     }
     job(s, "hermes", "https://music.amazon.com/tracks/B0FD256Q8F", Status::Queued);
     // A Spotify link Odesli found on Tidal, waiting for Apollo.
@@ -185,6 +191,57 @@ pub fn queue_indeterminate(s: &mut App) {
     let job = &mut s.jobs[0];
     job.progress = None;
     job.stage = Some("Getting a download token".into());
+}
+
+pub fn downloader_names(s: &mut App) {
+    *s = app();
+    let id = job(s, "nereus", "https://music.amazon.com/tracks/example", Status::Running);
+    describe(s, id, "ByB WOW", "KAROL G, Judeline & rusowsky", "ByB WOW", "");
+    let job = s.jobs.iter_mut().find(|job| job.id == id).unwrap();
+    job.extension.manifest.id = "hera".into();
+    job.extension.manifest.name = "Hera".into();
+    job.extension.manifest.description = "hera.example".into();
+    job.quality = None;
+    job.stage = Some("Verifying with Hera".into());
+    job.resolved = Some(("Odesli".into(), services::detect("open.spotify.com")));
+    job.log = vec!["Checking the stream".into()];
+}
+
+pub fn queue_recovered(s: &mut App) {
+    queue(s);
+    s.queue_paused = true;
+    s.jobs[0].handle = None;
+    s.jobs[0].status = Status::Interrupted;
+    s.jobs[0].progress = None;
+    s.jobs[0].stage = None;
+}
+
+pub fn queue_recovery_error(s: &mut App) {
+    home(s);
+    s.queue_error = Some("Another window is using the saved queue. Close it and retry recovery.".into());
+}
+
+pub fn queue_retrying(s: &mut App) {
+    queue(s);
+    let job = &mut s.jobs[0];
+    job.handle = None;
+    job.status = Status::WaitingRetry;
+    job.control.retry_at = Some(crate::jobs::now()+45);
+    job.control.auto_attempts = 1;
+    job.control.failure = Some(crate::protocol::Failure { code: "rate_limited".into(), message: "The service asked to retry later".into(), retryable: true, retry_after: Some(45) });
+}
+
+pub fn queue_save_recovery(s: &mut App) {
+    queue(s);
+    s.jobs.truncate(1);
+    let job = &mut s.jobs[0];
+    job.handle = None;
+    job.status = Status::Failed("The destination folder is not writable".into());
+    job.output=PathBuf::from("C:/Music");
+    job.control.failure = Some(crate::protocol::Failure::new("storage", "The destination folder is not writable"));
+    job.control.recovery = Some(crate::recovery::SavedOutput {
+        directory: Some(PathBuf::from("C:/Music/.flacora-recovery")), source_output: PathBuf::from("C:/Music"), files: vec!["C:/Music/.flacora-recovery/Golden.flac".into()],
+    });
 }
 
 /// Odesli found a Spotify link on Tidal, Deezer, and Amazon Music; the user picks.
@@ -462,7 +519,9 @@ pub fn extension_updates_light(s: &mut App) {
 
 pub fn extension_updates_current(s: &mut App) {
     extensions_page(s);
-    let versions = crate::extension_updates::parse(include_bytes!("fixtures/extension-updates.json")).unwrap();
+    let versions = s.installed.iter().map(|item| {
+        (item.manifest.id.clone(), semver::Version::parse(&item.manifest.version).expect("valid fixture version"))
+    }).collect::<crate::extension_updates::Versions>();
     s.apply(crate::app::Msg::ExtensionVersionsChecked(Ok(versions)));
 }
 
@@ -735,4 +794,23 @@ pub fn loading(s: &mut App) {
     let mut app = App::default();
     app.paths = Paths { root: PathBuf::from("C:/Users/you/AppData/Local/Flacora") };
     *s = app;
+}
+
+pub fn queue_close(s: &mut App) { queue(s); s.confirm_action=Some(crate::app::ConfirmAction::Exit); }
+pub fn queue_cleanup(s: &mut App) { queue(s); s.confirm_action=Some(crate::app::ConfirmAction::ClearUnsuccessful); }
+pub fn settings_automation(s: &mut App) { settings(s); s.settings.destination_services=vec!["qobuz".into(),"tidal".into(),"deezer".into()]; s.settings.force_destination=true; s.settings.downloader_failover=true; }
+
+pub fn choose_ambiguous(s: &mut App) { choose(s); s.jobs[0].control.ambiguous=true; }
+pub fn downloads_batch_policy(s: &mut App) { downloads_batch_input(s); s.settings.destination_services=vec!["qobuz".into(),"tidal".into()]; s.use_saved_batch_policy(); }
+
+pub fn extension_identity_migration(s:&mut App) {
+    *s=app();s.page=Page::Extensions;
+    let mut previous=installed("hera");previous.manifest.id="previous-downloader".into();previous.manifest.name="Previous Downloader".into();
+    s.installed=vec![previous.clone()];
+    s.settings.preferred.insert("tidal".into(),"previous-downloader".into());
+    s.settings.options.insert("previous-downloader/quality".into(),"hires".into());
+    job(s,"hera","https://tidal.com/track/1",Status::Failed("Previous Downloader was interrupted".into()));
+    s.jobs[0].extension=previous;s.jobs[0].option_values.insert("quality".into(),"hires".into());
+    let mut updated=installed("hera");updated.manifest.legacy_fingerprints=vec![extensions::identity_fingerprint("previous-downloader"),extensions::identity_fingerprint("Previous Downloader")];
+    s.apply(crate::app::Msg::Imported(PathBuf::from("hera.fext"),Ok(Box::new(updated))));
 }

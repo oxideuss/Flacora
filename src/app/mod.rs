@@ -47,6 +47,9 @@ pub enum QueueFilter {
     Active,
     Choosing,
     Failed,
+    Interrupted,
+    Cancelled,
+    Retrying,
     Done,
 }
 
@@ -81,6 +84,8 @@ impl LibrarySort {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmAction {
     CancelAll,
+    Exit,
+    ClearUnsuccessful,
     RemoveExtension(String),
     RemoveAllExtensions,
     ResetDownloadSettings,
@@ -96,7 +101,7 @@ pub(crate) enum SaveState {
 }
 
 pub enum Msg {
-    Loaded { installed: Vec<Installed>, settings: Settings, history: Vec<Entry> },
+    Loaded { installed: Vec<Installed>, settings: Settings, history: Vec<Entry>, queue: Result<crate::queue::Loaded, String> },
     PackagesPicked(Vec<PathBuf>),
     /// A package file was installed (or refused).
     Imported(PathBuf, Result<Box<Installed>, String>),
@@ -109,11 +114,13 @@ pub enum Msg {
     ExtensionStatus { id: String, check: u64, status: ExtensionStatus },
     SettingsSaved(Result<(), String>),
     HistorySaved(Result<(), String>),
+    QueueSaved(u64, Result<(), String>),
+    QueueLoaded(Result<crate::queue::Loaded, String>),
     Job(u64, JobEvent),
     JobStaging(u64, tempfile::TempDir),
     Catalog(u64, JobEvent),
     CatalogArtwork(String, Option<Vec<u8>>),
-    DownloadPlaced(u64, Result<Vec<String>, String>),
+    RecoveryFinished(u64, Result<Vec<String>, crate::protocol::Failure>),
     JobValidated(u64, Result<Vec<String>, String>),
     TagsWritten(u64, Result<library::TaggedTrack, String>),
     /// Cover art for a job: the cached file and its bytes.
@@ -157,6 +164,7 @@ pub struct App {
     pub url: TextEdit,
     /// The destination chosen for an exact Downloads draft.
     pub(crate) batch_destination: Option<(String, &'static services::Service)>,
+    pub(crate) batch_manual: Option<String>,
     pub search: TextEdit,
     pub catalog: crate::catalog::Catalog,
     pub flac_checker: crate::flac_checker::Checker,
@@ -187,6 +195,13 @@ pub struct App {
     pub extension_filter: Option<extensions::Kind>,
     pub(crate) settings_save: SaveState,
     pub(crate) history_save: SaveState,
+    pub(crate) queue_lease: Option<std::fs::File>,
+    pub(crate) queue_revision: u64,
+    pub(crate) queue_fingerprint: Option<u64>,
+    pub(crate) queue_saving: bool,
+    pub queue_loading: bool,
+    pub queue_error: Option<String>,
+    pub(crate) provider_cooldowns: BTreeMap<String, u64>,
     /// Decoded covers by cached file path.
     pub images: BTreeMap<String, Image>,
     pub(crate) image_order: VecDeque<String>,
@@ -235,6 +250,7 @@ impl Default for App {
             page: Page::Downloads,
             url: TextEdit::default(),
             batch_destination: None,
+            batch_manual: None,
             search: TextEdit::default(),
             catalog: crate::catalog::Catalog::default(),
             flac_checker: crate::flac_checker::Checker::default(),
@@ -265,6 +281,13 @@ impl Default for App {
             extension_filter: None,
             settings_save: SaveState::Idle,
             history_save: SaveState::Idle,
+            queue_lease: None,
+            queue_revision: 0,
+            queue_fingerprint: None,
+            queue_saving: false,
+            queue_loading: false,
+            queue_error: None,
+            provider_cooldowns: BTreeMap::new(),
             images: BTreeMap::new(),
             image_order: VecDeque::new(),
             image_cache: None,
@@ -304,6 +327,7 @@ impl Default for App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.flush_queue();
         if self.link.is_none() {
             return;
         }
@@ -329,6 +353,7 @@ impl App {
 
     /// Connects background work to the window and starts loading.
     pub fn connect(&mut self, waker: Waker) {
+        self.queue_loading = true;
         if self.image_cache.is_none() {
             self.images(waker.clone());
         }
@@ -340,6 +365,7 @@ impl App {
                 installed: store::load_installed(&paths),
                 settings: store::load_settings(&paths),
                 history: library::load(&paths),
+                queue: crate::queue::load(&paths),
             }
         });
         self.background(|| Msg::UpdateChecked(updates::check()));
@@ -404,11 +430,17 @@ impl App {
 
     pub fn apply(&mut self, msg: Msg) {
         match msg {
-            Msg::Loaded { installed, settings, history } => {
+            Msg::Loaded { installed, settings, history, queue } => {
+                self.queue_loading = false;
                 self.installed = installed;
                 self.settings = settings;
                 self.history = history;
                 self.loaded = true;
+                match queue {
+                    Ok(queue) => self.restore_queue(queue),
+                    Err(error) => self.queue_error = Some(error),
+                }
+                for installed in self.installed.clone() {self.migrate_extension_references(&installed);}
                 self.load_catalog_home_if_idle();
                 self.refresh_tools();
                 self.load_history_covers();
@@ -419,6 +451,7 @@ impl App {
                     self.pending_checks.extend(self.installed.iter().map(|i| i.manifest.id.clone()));
                     self.start_import();
                 }
+                self.pump();
             }
             Msg::PackagesPicked(mut files) => {
                 self.browsing_packages = false;
@@ -552,6 +585,23 @@ impl App {
                     self.save_history();
                 }
             }
+            Msg::QueueSaved(fingerprint, result) => {
+                self.queue_saving = false;
+                self.queue_fingerprint = Some(fingerprint);
+                match result {
+                    Ok(()) => self.pump(),
+                    Err(error) => {
+                        self.queue_error = Some(format!("Could not save the queue: {error}"));
+                    }
+                }
+            }
+            Msg::QueueLoaded(result) => {
+                self.queue_loading = false;
+                match result {
+                    Ok(queue) => { self.restore_queue(queue); self.pump(); }
+                    Err(error) => self.queue_error = Some(error),
+                }
+            }
             Msg::Job(id, event) => self.job_event(id, event),
             Msg::JobStaging(id, staging) => {
                 if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id && j.is_running()) {
@@ -560,7 +610,16 @@ impl App {
             }
             Msg::Catalog(id, event) => self.catalog.event(id, event),
             Msg::CatalogArtwork(url, bytes) => self.catalog_artwork_loaded(url, bytes),
-            Msg::DownloadPlaced(id, result) => self.download_placed(id, result),
+            Msg::RecoveryFinished(id, result) => match result {
+                Ok(files) => self.download_placed(id, Ok(files)),
+                Err(failure) => {
+                    if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+                        job.options_need_review = failure.code == "quality_unavailable";
+                        job.control.failure = Some(failure.clone());
+                    }
+                    self.download_placed(id, Err(failure.message));
+                }
+            },
             Msg::JobValidated(id, result) => self.job_validated(id, result),
             Msg::TagsWritten(id, result) => self.tags_written(id, result),
             Msg::JobCover(id, path, bytes) => self.job_cover(id, path, bytes),
@@ -594,19 +653,23 @@ impl App {
             Msg::Error(e) if e.is_empty() => {}
             Msg::Error(e) => self.error(e),
         }
+        self.checkpoint_queue();
     }
 
     fn add_installed(&mut self, installed: Installed) {
         let id = installed.manifest.id.clone();
-        let alias = extensions::legacy_web_id(&id);
-        self.installed.retain(|i| i.manifest.id != id && alias != Some(i.manifest.id.as_str()));
-        if alias.is_some() && self.catalog.provider.as_deref() == alias {
-            self.catalog.select_provider(id.clone());
-        }
+        let alias=extensions::legacy_web_id(&id);
+        let previous:Vec<String>=self.installed.iter().filter(|item| installed.manifest.replaces(&item.manifest.id) || alias==Some(item.manifest.id.as_str()))
+            .map(|item|item.manifest.id.clone()).collect();
+        self.migrate_extension_references(&installed);
+        if self.extension_settings.as_deref().is_some_and(|old|installed.manifest.replaces(old)) {self.extension_settings=Some(id.clone());}
+        self.installed.retain(|item|item.manifest.id!=id && !previous.contains(&item.manifest.id));
+        if self.catalog.provider.as_ref().is_some_and(|provider|previous.contains(provider)) {self.catalog.select_provider(id.clone());}
         self.installed.push(installed);
-        self.installed.sort_by_key(|i| i.manifest.name.to_lowercase());
-        if let Some(alias) = alias {
-            self.forget_status(alias);
+        self.installed.sort_by_key(|item|item.manifest.name.to_lowercase());
+        for old in previous {self.forget_status(&old);}
+        for index in 0..self.jobs.len() {
+            if self.jobs[index].status==crate::jobs::Status::Choosing {self.jobs[index].choices=self.download_choices(&self.jobs[index].links);}
         }
         self.forget_status(&id);
         self.pending_checks.insert(id);

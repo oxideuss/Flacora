@@ -63,6 +63,10 @@ impl Paths {
         self.root.join("history.json")
     }
 
+    pub fn queue(&self) -> PathBuf {
+        self.root.join("queue.json")
+    }
+
     /// Cached cover art, named by content hash.
     pub fn covers(&self) -> PathBuf {
         self.root.join("covers")
@@ -159,6 +163,13 @@ pub struct Settings {
     pub layout: crate::output::Layout,
     pub auto_tag: bool,
     pub max_concurrent_jobs: usize,
+    pub resume_queue_on_start: bool,
+    pub resolver_failover: bool,
+    pub downloader_failover: bool,
+    pub destination_services: Vec<String>,
+    pub force_destination: bool,
+    pub retry_limit: u8,
+    pub job_timeout_seconds: u64,
     pub theme: Theme,
     pub theme_preset: ThemePreset,
     /// Extension id to use per service key, when several are installed.
@@ -171,7 +182,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             output: default_output(), helpers: HelperPaths::default(), layout: crate::output::Layout::default(), auto_tag: false,
-            max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS, theme: Theme::System,
+            max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS, resume_queue_on_start: false,
+            resolver_failover: true, downloader_failover: false, destination_services: Vec::new(), force_destination: false, retry_limit: 3, job_timeout_seconds: 900, theme: Theme::System,
             theme_preset: ThemePreset::default(), preferred: BTreeMap::new(), options: BTreeMap::new(),
         }
     }
@@ -212,6 +224,21 @@ pub fn load_settings(paths: &Paths) -> Settings {
         },
         layout: serde_json::from_value(json["layout"].clone()).unwrap_or_default(),
         auto_tag: json["auto_tag"].as_bool().unwrap_or_default(),
+        resume_queue_on_start: json["resume_queue_on_start"].as_bool().unwrap_or_default(),
+        resolver_failover: json["resolver_failover"].as_bool().unwrap_or(true),
+        downloader_failover: json["downloader_failover"].as_bool().unwrap_or(false),
+        destination_services: json["destination_services"].as_array().map(|values| {
+            let mut services = Vec::new();
+            for value in values {
+                if let Some(service) = value.as_str().and_then(crate::services::by_name)
+                    && crate::services::SERVICES[..crate::services::PRIMARY_DOWNLOAD_COUNT].contains(service)
+                    && !services.contains(&service.key.to_owned()) { services.push(service.key.to_owned()); }
+            }
+            services
+        }).unwrap_or_default(),
+        force_destination: json["force_destination"].as_bool().unwrap_or(false),
+        retry_limit: json["retry_limit"].as_u64().unwrap_or(3).clamp(1, 5) as u8,
+        job_timeout_seconds: json["job_timeout_seconds"].as_u64().unwrap_or(900).clamp(30, 3600),
         max_concurrent_jobs: json["max_concurrent_jobs"]
             .as_u64()
             .map(|n| (n as usize).clamp(1, 4))
@@ -233,6 +260,13 @@ pub fn save_settings(paths: &Paths, settings: &Settings) -> Result<(), String> {
             "layout": settings.layout,
             "auto_tag": settings.auto_tag,
             "max_concurrent_jobs": settings.max_concurrent_jobs.clamp(1, 4),
+            "resume_queue_on_start": settings.resume_queue_on_start,
+            "resolver_failover": settings.resolver_failover,
+            "downloader_failover": settings.downloader_failover,
+            "destination_services": settings.destination_services,
+            "force_destination": settings.force_destination,
+            "retry_limit": settings.retry_limit,
+            "job_timeout_seconds": settings.job_timeout_seconds,
             "theme": settings.theme.key(),
             "theme_preset": settings.theme_preset.key(),
             "preferred": settings.preferred,
@@ -667,6 +701,12 @@ fn install_file_locked(paths: &Paths, package: &Path, can_replace: impl Fn(&str)
     {
         return Err(format!("Use the installed {new} extension."));
     }
+    for existing in load_installed(paths) {
+        if existing.manifest.replaces(&manifest.id) {return Err(format!("Use the installed {} extension.",existing.manifest.name));}
+        if manifest.replaces(&existing.manifest.id) && !can_replace(&existing.manifest.id) {
+            return Err(format!("{} is in use. Try installing again when it is idle.",manifest.name));
+        }
+    }
     let alias = extensions::legacy_web_id(&manifest.id);
     if !can_replace(&manifest.id) || alias.is_some_and(|legacy| !can_replace(legacy)) {
         return Err(format!("{} is in use. Try dropping the package again when it is idle.", manifest.name));
@@ -692,6 +732,7 @@ fn install_file_locked(paths: &Paths, package: &Path, can_replace: impl Fn(&str)
             let _ = fs::set_permissions(&staging_exe, fs::Permissions::from_mode(mode));
         }
     }
+    let migration=crate::migration::InstallMigration::stage(paths,&installed.manifest)?;
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let archived = if let Some(legacy) = alias {
         let old = paths.extension(legacy);
@@ -717,6 +758,7 @@ fn install_file_locked(paths: &Paths, package: &Path, can_replace: impl Fn(&str)
     if let Some((_, backup)) = archived {
         let _ = fs::remove_dir_all(&backup);
     }
+    migration.commit();
     Ok(installed)
 }
 
