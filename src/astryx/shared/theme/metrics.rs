@@ -32,6 +32,7 @@ pub(super) fn apply(k: &mut Kit, dialog_radius: f32, dialog_title: TextStyle) {
         radius: dialog_radius,
         padding: 16.0,
         title: Some(dialog_title),
+        ..DialogMetrics::kit(k)
     });
     k.metrics.switch = Some(rune_kit::BySize {
         regular: SwitchMetrics {
@@ -47,6 +48,7 @@ pub(super) fn apply(k: &mut Kit, dialog_radius: f32, dialog_title: TextStyle) {
     k.metrics.progress = Some(ProgressMetrics {
         height: 8.0,
         border_width: 0.0,
+        track_radius: 4.0,
         fill_radius: 4.0,
     });
 }

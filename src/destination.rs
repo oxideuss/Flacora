@@ -42,7 +42,7 @@ impl App {
     }
 }
 
-fn canonical(value: &str) -> String {
+pub(crate) fn canonical(value: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(value) else { return value.trim().into() };
     let host = url.host_str().unwrap_or_default().trim_start_matches("www.").to_ascii_lowercase();
     let parts: Vec<_> = url.path_segments().into_iter().flatten().filter(|part| !part.is_empty()).collect();

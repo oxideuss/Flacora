@@ -6,18 +6,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod automation;
 mod catalog;
 mod extensions;
 mod extension_updates;
+mod management;
 mod fixtures;
 mod flac_checker;
 mod astryx;
 use astryx::icons;
 mod jobs;
 mod library;
+mod lyrics;
 mod migration;
 mod output;
 mod package_picker;
+mod player;
 mod protocol;
 mod queue;
 mod recovery;
@@ -59,8 +63,10 @@ fn setup(s: &mut App, waker: rune::Waker) {
 fn poll(s: &mut App, clock: f64, tx: &mut rune::Tx) -> bool {
     let received = s.drain_with(clock, tx);
     let checked = s.flac_checker.poll();
+    let playback = s.poll_player(clock,tx);
     let workflow_changed = s.poll_workflow(clock, tx);
-    s.tick_notifications(clock, tx) || received || checked || workflow_changed
+    let automation = s.poll_automation(clock,tx);
+    s.tick_notifications(clock, tx) || received || checked || workflow_changed || playback || automation
 }
 
 pub(crate) fn on_key(s: &mut App, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
@@ -179,7 +185,7 @@ pub(crate) fn on_key(s: &mut App, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> boo
 }
 
 pub(crate) fn close_request(s: &mut App, _: &mut rune::Tx) -> rune::CloseResponse {
-    if s.active_jobs() > 0 || s.queue_error.is_some() {
+    if s.active_jobs() > 0 || s.queue_error.is_some() || !s.pending_writes.is_empty() {
         s.confirm_action = Some(app::ConfirmAction::Exit);
         rune::CloseResponse::Defer
     } else if s.link.is_some() && let Err(error)=s.save_queue_before_exit() {
@@ -201,8 +207,10 @@ fn main() {
         on_key: Some(on_key),
         scenes: &[
             ("home", fixtures::home),
+            ("qobuz-downloaders", fixtures::qobuz_downloaders),
             ("downloads-batch-input", fixtures::downloads_batch_input),
             ("queue", fixtures::queue),
+            ("queue-schedule", fixtures::queue_schedule),
             ("queue-actions", fixtures::queue_actions),
             ("queue-cancel-confirmation", fixtures::queue_cancel_confirmation),
             ("queue-indeterminate", fixtures::queue_indeterminate),
@@ -223,6 +231,16 @@ fn main() {
             ("spotify", fixtures::spotify),
             ("fresh", fixtures::fresh),
             ("library", fixtures::library),
+            ("library-scanning", fixtures::library_scanning),
+            ("library-albums", fixtures::library_albums),
+            ("library-upgrade", fixtures::library_upgrade),
+            ("library-hires", fixtures::library_hires),
+            ("library-grid", fixtures::library_grid),
+            ("mini-player", fixtures::mini_player),
+            ("tag-editor",fixtures::tag_editor),
+            ("art-editor",fixtures::art_editor),
+            ("gain-editor",fixtures::gain_editor),
+            ("library-local-lyrics", fixtures::library_local_lyrics),
             ("library-search", fixtures::library_search),
             ("library-sources", fixtures::library_sources),
             ("library-single", fixtures::library_single),
@@ -231,6 +249,8 @@ fn main() {
             ("lookup-picker", fixtures::lookup_picker),
             ("library-outdated-metadata", fixtures::library_outdated_metadata),
             ("catalog", fixtures::catalog_results),
+            ("catalog-collection", fixtures::catalog_collection),
+            ("catalog-saved", fixtures::catalog_saved),
             ("catalog-feed", fixtures::catalog_feed),
             ("catalog-spotify-feed", fixtures::catalog_spotify_feed),
             ("catalog-idle", fixtures::catalog_idle),
@@ -241,6 +261,7 @@ fn main() {
             ("catalog-overflow", fixtures::catalog_overflow),
             ("catalog-missing-extension", fixtures::catalog_missing_extension),
             ("lookup-queue", fixtures::lookup_queue),
+            ("lyrics-embedded", fixtures::embedded_lyrics_queue),
             ("extensions", fixtures::extensions_page),
             ("extension-identity-migration", fixtures::extension_identity_migration),
             ("required-extension-updates", fixtures::required_extension_updates_list),
@@ -252,6 +273,7 @@ fn main() {
             ("extension-offline-order", fixtures::extension_offline_order),
             ("extension-offline-details", fixtures::extension_offline_details),
             ("extension-options", fixtures::extension_options),
+            ("extension-details",fixtures::extension_details),
             ("cover-art-size", fixtures::cover_art_size),
             ("extension-updates", fixtures::extension_updates_available),
             ("extension-updates-light", fixtures::extension_updates_light),
@@ -273,8 +295,10 @@ fn main() {
             ("settings-update-available", fixtures::settings_update_available),
             ("output-settings", fixtures::output_settings),
             ("settings-numbered-output", fixtures::numbered_output_settings),
+            ("settings-template", fixtures::template_settings),
             ("settings-auto-tag-available", fixtures::auto_tag_available_settings),
             ("settings-auto-tag", fixtures::auto_tag_settings),
+            ("settings-lyrics", fixtures::lyrics_settings),
             ("settings-without-ffmpeg", fixtures::settings_without_ffmpeg),
             ("settings-without-browser", fixtures::settings_without_browser),
             ("settings-helper-overrides", fixtures::settings_helper_overrides),

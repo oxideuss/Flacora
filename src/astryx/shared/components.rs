@@ -56,7 +56,7 @@ impl Button {
         self
     }
     pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.inner = self.inner.on_press_tx(f);
+        self.inner = self.inner.on_press(f);
         self
     }
     pub fn action(mut self) -> Self {
@@ -129,7 +129,7 @@ impl IconButton {
         self
     }
     pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.inner = self.inner.on_press_tx(f);
+        self.inner = self.inner.on_press(f);
         self
     }
     pub fn danger(mut self) -> Self {

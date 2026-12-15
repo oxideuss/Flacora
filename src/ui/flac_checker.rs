@@ -25,7 +25,7 @@ pub fn page(s: &App, k: &'static Kit, overlays: &mut Vec<El>) -> El {
         let active = s.flac_drop_over;
         let title = if active { "Drop to Check" } else { "Drop FLAC Files" };
         let zone = file_drop_target(k, title, "Drop one or more .flac files here, or click to browse.", active, false)
-            .key("flac-browse").label("Browse for FLAC Files").on_press_tx(browse);
+            .key("flac-browse").label("Browse for FLAC Files").on_press(browse);
         col().key("flac-empty").w_full().grow(1.0).min_h(0.0).center().child(zone)
     } else {
         let done = entries.iter().filter(|entry| entry.result.is_some()).count();

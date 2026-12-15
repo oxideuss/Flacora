@@ -157,7 +157,7 @@ pub fn skeleton(k: &Kit, width: Option<f32>, height: f32, radius: f32, index: us
 /// A full-width notice in a status's colours: info, success, warning or error.
 pub fn banner(k: &Kit, key: String, tone: Option<Tone>, title: &str, detail: El, action: Option<El>) -> El {
     let (colors, glyph, role) = match tone {
-        None => (k.c.info, &icons::CIRCLE_INFO, "status"),
+        None | Some(Tone::Info) => (k.c.info, &icons::CIRCLE_INFO, "status"),
         Some(Tone::Success) => (k.c.success, &icons::CIRCLE_CHECK, "status"),
         Some(Tone::Warning) => (k.c.warning, &icons::TRIANGLE_ALERT, "alert"),
         Some(Tone::Error) => (k.c.danger, &icons::CIRCLE_X, "alert"),

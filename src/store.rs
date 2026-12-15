@@ -162,7 +162,12 @@ pub struct Settings {
     pub helpers: HelperPaths,
     pub layout: crate::output::Layout,
     pub auto_tag: bool,
+    pub lyrics: crate::lyrics::Preferences,
+    pub saved: crate::catalog::shelf::Saved,
+    pub disabled: std::collections::BTreeSet<String>,
+    pub stats: BTreeMap<String,crate::management::Stats>,
     pub max_concurrent_jobs: usize,
+    pub speed_limit: u64,
     pub resume_queue_on_start: bool,
     pub resolver_failover: bool,
     pub downloader_failover: bool,
@@ -182,7 +187,11 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             output: default_output(), helpers: HelperPaths::default(), layout: crate::output::Layout::default(), auto_tag: false,
+            lyrics: Default::default(),
+            saved: Default::default(),
+            disabled: Default::default(), stats: Default::default(),
             max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS, resume_queue_on_start: false,
+            speed_limit: 0,
             resolver_failover: true, downloader_failover: false, destination_services: Vec::new(), force_destination: false, retry_limit: 3, job_timeout_seconds: 900, theme: Theme::System,
             theme_preset: ThemePreset::default(), preferred: BTreeMap::new(), options: BTreeMap::new(),
         }
@@ -224,6 +233,10 @@ pub fn load_settings(paths: &Paths) -> Settings {
         },
         layout: serde_json::from_value(json["layout"].clone()).unwrap_or_default(),
         auto_tag: json["auto_tag"].as_bool().unwrap_or_default(),
+        lyrics: serde_json::from_value(json["lyrics"].clone()).unwrap_or_default(),
+        saved: serde_json::from_value(json["saved"].clone()).unwrap_or_default(),
+        disabled: serde_json::from_value(json["disabled"].clone()).unwrap_or_default(),
+        stats: serde_json::from_value(json["stats"].clone()).unwrap_or_default(),
         resume_queue_on_start: json["resume_queue_on_start"].as_bool().unwrap_or_default(),
         resolver_failover: json["resolver_failover"].as_bool().unwrap_or(true),
         downloader_failover: json["downloader_failover"].as_bool().unwrap_or(false),
@@ -243,6 +256,7 @@ pub fn load_settings(paths: &Paths) -> Settings {
             .as_u64()
             .map(|n| (n as usize).clamp(1, 4))
             .unwrap_or(DEFAULT_MAX_CONCURRENT_JOBS),
+        speed_limit: json["speed_limit"].as_u64().unwrap_or_default().min(102400),
         theme: Theme::ALL.into_iter().find(|t| json["theme"].as_str() == Some(t.key())).unwrap_or_default(),
         theme_preset: ThemePreset::ALL.into_iter().find(|t| json["theme_preset"].as_str() == Some(t.key())).unwrap_or_default(),
         preferred: map("preferred"),
@@ -259,7 +273,12 @@ pub fn save_settings(paths: &Paths, settings: &Settings) -> Result<(), String> {
             "cloakbrowser_executable": settings.helpers.browser_executable.as_ref().map(|path| path.to_string_lossy()),
             "layout": settings.layout,
             "auto_tag": settings.auto_tag,
+            "lyrics": settings.lyrics,
+            "saved": settings.saved,
+            "disabled": settings.disabled,
+            "stats": settings.stats,
             "max_concurrent_jobs": settings.max_concurrent_jobs.clamp(1, 4),
+            "speed_limit": settings.speed_limit,
             "resume_queue_on_start": settings.resume_queue_on_start,
             "resolver_failover": settings.resolver_failover,
             "downloader_failover": settings.downloader_failover,
@@ -667,6 +686,24 @@ pub fn load_installed(paths: &Paths) -> Vec<Installed> {
 pub const PACKAGE: &str = "fext";
 pub const PACKAGE_EXTENSIONS: [&str; 3] = [PACKAGE, "flacora", "zip"];
 
+pub fn verify_binaries(dir:&Path, manifest:&Manifest)->Result<(),String>{
+    use sha2::{Digest,Sha256};
+    let checks=manifest.sha256.as_ref().ok_or("This package predates checksums.")?;
+    let exe=manifest.executable.get(extensions::platform()).ok_or("No executable for this platform.")?;
+    if !checks.contains_key(&exe.replace('\\',"/")){return Err("The executable has no SHA-256 checksum.".into());}
+    let root=dir.canonicalize().map_err(|e|e.to_string())?;
+    for (name,expected) in checks{
+        let path=root.join(name);
+        if !extensions::is_safe_relative_path(name) || !path.symlink_metadata().is_ok_and(|m|m.is_file())
+            || !path.canonicalize().is_ok_and(|p|p.starts_with(&root)){return Err("Missing or unsafe file in checksum list.".into());}
+        let mut file=File::open(&path).map_err(|e|e.to_string())?;
+        let mut digest=Sha256::new();
+        std::io::copy(&mut file,&mut digest).map_err(|e|e.to_string())?;
+        if !format!("{:x}",digest.finalize()).eq_ignore_ascii_case(expected){return Err(format!("SHA-256 mismatch for {name}."));}
+    }
+    Ok(())
+}
+
 /// Installs a dropped package, replacing an older install if it is idle.
 pub fn install_file(paths: &Paths, package: &Path, can_replace: impl Fn(&str) -> bool) -> Result<Installed, String> {
     with_lock(paths, || install_file_locked(paths, package, can_replace))
@@ -724,6 +761,7 @@ fn install_file_locked(paths: &Paths, package: &Path, can_replace: impl Fn(&str)
     if !valid_exe {
         return Err(format!("The package is missing its executable ({relative})"));
     }
+    if installed.manifest.sha256.is_some(){verify_binaries(staging.path(),&installed.manifest)?;}
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

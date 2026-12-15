@@ -60,6 +60,8 @@ pub struct Job {
     pub output: PathBuf,
     pub layout: Layout,
     pub auto_tag: bool,
+    pub lyrics: crate::lyrics::Preferences,
+    pub lyrics_outcome: Option<crate::lyrics::Outcome>,
     pub staging: Option<tempfile::TempDir>,
     pub status: Status,
     pub title: Option<String>,
@@ -115,8 +117,10 @@ impl Job {
             options_need_review: false,
             control: crate::workflow::Control { destinations: settings.destination_services.clone(), quality, allow_lower_quality, ..crate::workflow::Control::default() },
             output: settings.output.clone(),
-            layout: settings.layout,
+            layout: settings.layout.clone(),
             auto_tag: settings.auto_tag,
+            lyrics: settings.lyrics.clone(),
+            lyrics_outcome: None,
             staging: None,
             lookup_file: None,
             status: Status::Queued,
@@ -248,6 +252,7 @@ fn job_line(job: &mut Job, line: String) -> Option<String> {
         }
         Some(Event::Recording(_)) => {}
         Some(Event::Transfer(transfer)) => {
+            if transfer.speed.is_some(){job.control.last_speed=transfer.speed;}
             if let Some(total) = transfer.total { job.progress=Some((transfer.bytes as f64/total as f64).clamp(0.0,1.0) as f32); }
             job.control.transfer=Some(transfer);
         }
@@ -345,6 +350,9 @@ impl App {
             added += 1;
         }
         if added > 0 {
+            if let Some(first)=self.jobs.iter_mut().find(|j|j.id==batch_id) {
+                first.control.skipped=duplicates + unsupported.len();
+            }
             self.url.clear();
             self.batch_destination = None;
             self.batch_manual = None;
@@ -365,7 +373,7 @@ impl App {
             return;
         }
         let Some(entry) = self.history.get(index).cloned() else { return };
-        let Some(extension) = self.installed.iter().find(|i| i.manifest.id == extension_id && i.manifest.supports_lookup()).cloned() else {
+        let Some(extension) = self.enabled_extensions().find(|i| i.manifest.id == extension_id && i.manifest.supports_lookup()).cloned() else {
             return;
         };
         if self.removing.contains(extension_id) {
@@ -387,7 +395,7 @@ impl App {
         if self.wait_for_import() || self.library_selected.is_empty() {
             return;
         }
-        let Some(extension) = self.installed.iter().find(|i| i.manifest.id == extension_id && i.manifest.supports_lookup()).cloned() else {
+        let Some(extension) = self.enabled_extensions().find(|i| i.manifest.id == extension_id && i.manifest.supports_lookup()).cloned() else {
             return;
         };
         if self.removing.contains(extension_id) {
@@ -489,12 +497,21 @@ impl App {
         Some(job)
     }
 
+    // A tag writer replaces the FLAC. Let it finish before another lookup reads the same track.
+    pub(crate) fn lookup_blocked(&self, index: usize) -> bool {
+        let Some(file) = &self.jobs[index].lookup_file else { return false };
+        self.pending_writes.contains(file) || self.jobs.iter().enumerate().any(|(other, job)| {
+            job.lookup_file.as_ref() == Some(file)
+                && (job.is_running() || (other < index && !job.is_finished()))
+        })
+    }
+
     /// Starts queued jobs up to `max_concurrent_jobs`, keeping browser-backed extensions serialized
     /// against both running browser jobs and active browser status checks.
     pub fn pump(&mut self) {
         self.promote_due_retries(now());
         self.checkpoint_queue();
-        if self.queue_paused || self.queue_error.is_some() || self.queue_saving || self.importing > 0 || self.link.is_none() {
+        if self.automation.start.is_some() || self.queue_paused || self.queue_error.is_some() || self.queue_saving || self.importing > 0 || self.link.is_none() {
             return;
         }
         let limit = self.settings.max_concurrent_jobs.clamp(1, 4);
@@ -511,7 +528,7 @@ impl App {
                 });
             let mut next_index = None;
             for (index, job) in self.jobs.iter().enumerate() {
-                if job.status != Status::Queued || self.provider_cooling_down(&job.extension.manifest.id) {
+                if job.status != Status::Queued || self.provider_cooling_down(&job.extension.manifest.id) || self.lookup_blocked(index) {
                     continue;
                 }
                 let id = &job.extension.manifest.id;
@@ -525,6 +542,10 @@ impl App {
             }
             let Some(index) = next_index else { return };
             let id = self.jobs[index].extension.manifest.id.clone();
+            if self.settings.disabled.contains(&id) {
+                self.jobs[index].status=Status::Failed(format!("Enable {} to run this job.",self.jobs[index].extension.manifest.name));
+                continue;
+            }
             let live = self.installed.iter().find(|i| i.manifest.id == id).cloned();
             if self.removing.contains(&id) || live.is_none() {
                 let name = self.jobs[index].extension.manifest.name.clone();
@@ -571,7 +592,8 @@ impl App {
             let paths = self.paths.clone();
             let helpers = self.settings.helpers.clone();
             let output_dir = job.output.clone();
-            let layout = job.layout;
+            let limit = self.settings.speed_limit.saturating_mul(1024);
+            let layout = job.layout.clone();
             let url = job.url.clone();
             let lookup_file = job.lookup_file.clone();
             let picks = job.picks.clone();
@@ -628,6 +650,10 @@ impl App {
                     browser: &browser_text,
                 };
                 let mut env = helpers.command_env(&paths, &manifest, &fill);
+                if manifest.kind==Kind::Downloader {
+                    msg_send(Msg::Space(fs2::available_space(&output_dir).ok()));
+                    if limit>0 && manifest.speed_limit {env.push(("FLACORA_RATE_LIMIT_BPS".into(),limit.to_string()));}
+                }
                 if let Some(key) = resolver_source {
                     env.push((key, "1".into()));
                 }
@@ -662,6 +688,11 @@ impl App {
                 }
             }
             JobEvent::Exit(exit) => {
+                let work=&self.jobs[index];
+                if !work.cancelling && work.handle.is_some() {
+                    let ok=matches!(exit,Ok(0)) && !work.control.timed_out;
+                    self.log_attempt(work.extension.manifest.id.clone(),ok,work.control.last_speed);
+                }
                 let job = &mut self.jobs[index];
                 let cancelled = job.cancelling || job.handle.take().is_none();
                 job.handle = None;
@@ -743,6 +774,21 @@ impl App {
                                         })();
                                         Msg::TagsWritten(job_id, result)
                                     });
+                                } else if job.extension.manifest.kind == Kind::Lyrics && job.lyrics.embed && let Some(file) = file {
+                                    let handle = JobHandle::detached();
+                                    job.handle = Some(handle.clone());
+                                    job.stage = Some("Embedding Lyrics".into());
+                                    self.background(move || {
+                                        let valid = match validate_saved_files(parent.as_deref(), &files, true) {
+                                            Ok(files) => files,
+                                            Err(e) => return Msg::JobValidated(job_id, Err(e)),
+                                        };
+                                        let result = match valid.as_slice() {
+                                            [path] => crate::lyrics::embed(&file, Path::new(path), Some(&handle)).map_err(|e| e.to_string()),
+                                            _ => Err("Expected one lyrics file".into()),
+                                        };
+                                        Msg::LyricsSaved(job_id, valid, result)
+                                    });
                                 } else {
                                     self.background(move || Msg::JobValidated(job_id, validate_saved_files(parent.as_deref(), &files, true)));
                                 }
@@ -770,8 +816,30 @@ impl App {
         }
     }
 
+    pub fn lyrics_saved(&mut self, id: u64, files: Vec<String>, result: Result<crate::lyrics::Outcome, String>) {
+        let Some(job) = self.jobs.iter_mut().find(|job| job.id == id && job.is_running()) else { return };
+        job.handle = None;
+        if !job.cancelling {
+            match result {
+                Ok(outcome) => {
+                    job.lyrics_outcome = Some(outcome);
+                    if let Some(file) = job.lookup_file.as_ref().map(|path| path.to_string_lossy().into_owned()) {
+                        self.refresh_track_specs(file);
+                    }
+                }
+                Err(error) => {
+                    let message = format!("Lyrics saved separately. Could not embed them: {error}");
+                    job.log.push(message.clone());
+                    self.warn(message);
+                }
+            }
+        }
+        self.job_validated(id, Ok(files));
+    }
+
     pub fn job_validated(&mut self, job_id: u64, result: Result<Vec<String>, String>) {
         let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id && j.is_running()) else { return };
+        job.handle = None;
         let cancelled = job.cancelling;
         let is_downloader = job.extension.manifest.kind == Kind::Downloader;
         job.cancelling = false;
@@ -913,7 +981,7 @@ impl App {
     fn offer_choices(&mut self, job_id: u64) {
         let Some(index) = self.jobs.iter().position(|j| j.id == job_id) else { return };
         let choices = self.download_choices(&self.jobs[index].links);
-        let has_downloader = self.installed.iter().any(|item| item.manifest.kind == Kind::Downloader && !item.manifest.requires_update());
+        let has_downloader = self.enabled_extensions().any(|item| item.manifest.kind == Kind::Downloader && !item.manifest.requires_update());
         let resolver = self.jobs[index].extension.manifest.name.clone();
         let job = &mut self.jobs[index];
         if choices.is_empty() {
@@ -967,7 +1035,7 @@ impl App {
         }
         let Some(index) = self.jobs.iter().position(|j| j.id == job_id && j.status == Status::Choosing) else { return };
         let Some(picked) = self.jobs[index].choices.get(choice).cloned() else { return };
-        let Some(downloader) = self.installed.iter().find(|i| i.manifest.id == picked.downloader
+        let Some(downloader) = self.installed.iter().find(|i| !self.settings.disabled.contains(&i.manifest.id) && i.manifest.id == picked.downloader
             && !self.removing.contains(&i.manifest.id)).cloned() else {
             self.jobs[index].status = Status::Failed(format!("{} is no longer installed", picked.downloader_name));
             return;
@@ -1008,6 +1076,10 @@ impl App {
         job.finished = Some(date);
         let fallback_title = job.main_file().and_then(|f| PathBuf::from(f).file_stem().map(|s| s.to_string_lossy().into_owned()));
         let entry = Entry {
+            source_url: job.original_url.clone(),
+            verification: job.control.verification.clone(),
+            audio: Default::default(),
+            favorite: false,
             title: job.title.clone().or(fallback_title).unwrap_or_else(|| job.url.clone()),
             artist: job.artist.clone().unwrap_or_default(),
             album: job.album.clone().unwrap_or_default(),
@@ -1022,23 +1094,29 @@ impl App {
         let flac = job.saved.iter().find(|f| f.to_lowercase().ends_with(".flac")).cloned();
         let needs_cover = job.cover.is_none();
         let auto_tag = job.auto_tag;
+        let lyrics = job.lyrics.clone();
+        let mut next = self.jobs.iter().position(|job| job.status == Status::Queued).unwrap_or(self.jobs.len());
         if auto_tag
             && let Some(tagger) = self.tag_writer_for(&entry.url).cloned()
             && let Some(tag_job) = self.lookup_job(&entry, tagger, false)
         {
-            let next = self.jobs.iter().position(|job| job.status == Status::Queued).unwrap_or(self.jobs.len());
             self.jobs.insert(next, tag_job);
+            next += 1;
+        }
+        if let Some(id) = &lyrics.provider && flac.is_some() {
+            let provider = self.lyrics_providers().find(|item| item.manifest.id == *id).cloned();
+            if let Some(provider) = provider {
+                if let Some(mut lookup) = self.lookup_job(&entry, provider, false) {
+                    lookup.lyrics = lyrics;
+                    self.jobs.insert(next, lookup);
+                }
+            } else {
+                self.warn("The selected lyrics extension is unavailable. Choose another in Settings.");
+            }
         }
         self.history.insert(0, entry);
-        let evicted = self.history.len() > library::LIMIT;
-        if evicted {
-            self.history.truncate(library::LIMIT);
-        }
         self.save_history();
         self.refresh_library_files();
-        if evicted {
-            self.prune_unused_covers();
-        }
         // Extensions whose server tags the file may not report artwork; read it from the file.
         if let (true, Some(flac)) = (needs_cover, flac) {
             let paths = self.paths.clone();
@@ -1048,8 +1126,14 @@ impl App {
         }
     }
 
+    pub fn lyrics_providers(&self) -> impl Iterator<Item = &Installed> {
+        self.enabled_extensions().filter(|item| item.manifest.kind == Kind::Lyrics
+            && item.manifest.supports_lookup() && !self.removing.contains(&item.manifest.id)
+            && item.executable().is_some())
+    }
+
     pub fn download_tag_writers(&self) -> impl Iterator<Item = &Installed> {
-        self.installed.iter().filter(|extension| {
+        self.enabled_extensions().filter(|extension| {
             let manifest = &extension.manifest;
             manifest.can_write_tags() && !self.removing.contains(&manifest.id)
                 && !manifest.hosts.is_empty()
@@ -1158,7 +1242,7 @@ impl App {
             let Some(index) = self.jobs.iter().position(|j| j.id == job_id && j.status == Status::Choosing) else { continue };
             let Some(picked) = self.jobs[index].choices.get(choice_idx).cloned() else { continue };
             let Some(downloader) = self.installed.iter().find(|i| {
-                i.manifest.id == picked.downloader && !self.removing.contains(&i.manifest.id)
+                !self.settings.disabled.contains(&i.manifest.id) && i.manifest.id == picked.downloader && !self.removing.contains(&i.manifest.id)
             }).cloned() else { continue };
             self.queue_resolved_job(index, picked.service, picked.url, downloader);
         }
@@ -1230,6 +1314,7 @@ impl App {
     }
 
     pub fn toggle_queue_pause(&mut self) {
+        self.automation.start=None;
         self.queue_paused = !self.queue_paused;
         if !self.queue_paused {
             for job in &mut self.jobs {
@@ -1267,5 +1352,6 @@ pub(crate) fn reset_job_for_retry(job: &mut Job) {
     job.stage = None;
     job.finished = None;
     job.quality = None;
+    job.lyrics_outcome = None;
 
 }

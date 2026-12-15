@@ -16,6 +16,9 @@ pub struct Attempt {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Control {
+    pub verification:Option<String>,
+    pub skipped:usize,
+    pub saved_bytes:u64,
     pub generation: u64,
     pub destinations: Vec<String>,
     pub ambiguous: bool,
@@ -23,6 +26,8 @@ pub struct Control {
     pub services_tried: Vec<String>,
     #[serde(skip)]
     pub transfer: Option<crate::protocol::Transfer>,
+    #[serde(skip)]
+    pub last_speed: Option<u64>,
     pub recovery: Option<crate::recovery::SavedOutput>,
     pub checkpoint: Option<crate::resume::Checkpoint>,
     pub quality: Option<crate::extensions::AudioQuality>,
@@ -45,6 +50,8 @@ pub fn begin_attempt(job: &mut Job) {
     job.control.timed_out = false;
     job.control.failure = None;
     job.control.transfer = None;
+    job.control.verification=None;
+    job.control.last_speed=None;
     if !job.control.tried.contains(&job.extension.manifest.id) {
         job.control.tried.push(job.extension.manifest.id.clone());
     }

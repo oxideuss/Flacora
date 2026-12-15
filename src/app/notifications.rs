@@ -124,7 +124,6 @@ impl App {
                     }
                 }
                 self.history.sort_by_key(|entry| std::cmp::Reverse(entry.date));
-                self.history.truncate(library::LIMIT);
                 self.save_history();
                 self.load_history_covers();
                 self.refresh_library_files();

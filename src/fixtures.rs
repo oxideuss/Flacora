@@ -46,6 +46,10 @@ pub fn app() -> App {
 
 fn history() -> Vec<Entry> {
     let entry = |title: &str, artist: &str, album: &str, service: &str, extension: &str, quality: &str, ago: u64| Entry {
+        source_url: String::new(),
+        verification: None,
+        audio: Default::default(),
+        favorite: false,
         title: title.into(),
         artist: artist.into(),
         album: album.into(),
@@ -83,8 +87,10 @@ pub fn job(app: &mut App, extension: &str, url: &str, status: Status) -> u64 {
         control: crate::workflow::Control::default(),
         extension,
         output: app.settings.output.clone(),
-        layout: app.settings.layout,
+        layout: app.settings.layout.clone(),
         auto_tag: app.settings.auto_tag,
+        lyrics: app.settings.lyrics.clone(),
+        lyrics_outcome: None,
         staging: None,
         handle: (status == Status::Running).then(JobHandle::detached),
         cancelling: false,
@@ -124,6 +130,13 @@ pub fn home(s: &mut App) {
     *s = app();
 }
 
+pub fn qobuz_downloaders(s: &mut App) {
+    home(s);
+    s.installed = ["apollo", "artemis", "athena", "demeter", "hera", "zeus"].map(installed).into();
+    s.url = TextEdit::new("https://open.qobuz.com/track/1");
+    s.settings.preferred.insert("qobuz".into(), "demeter".into());
+}
+
 pub fn required_extension_updates(s: &mut App) {
     home(s);
     s.installed = ["apollo", "odesli", "betterlyrics", "spotify-web"].map(installed).into();
@@ -142,6 +155,14 @@ pub fn downloads_batch_input(s: &mut App) {
     home(s);
     s.url = TextEdit::new("https://open.spotify.com/track/1CPZ5BxNNd0n0nF4Orb9JS https://open.spotify.com/track/3CPFHaVEHkkH26hAEPgMMp");
     s.set_batch_service(services::by_name("Tidal"));
+}
+
+pub fn queue_schedule(s:&mut App){
+    queue(s);
+    s.automation.start=Some(crate::jobs::now()+3600);
+    s.automation.after=crate::automation::After::Notify;
+    s.toggle_queue_tools();
+    s.settings.speed_limit=1024;
 }
 
 pub fn queue(s: &mut App) {
@@ -333,6 +354,86 @@ pub fn library_sources(s: &mut App) {
     legacy.url = "https://open.spotify.com/track/1CPZ5BxNNd0n0nF4Orb9JS".into();
 }
 
+pub fn library_albums(s:&mut App) {
+    library(s);
+    s.browse.open=true;
+    s.browse.group=crate::library::browse::Group::Albums;
+    for (i,e) in s.history.iter_mut().enumerate(){
+        e.title=["Golden","How It's Done","Takedown","Golden"][i].into();
+        e.files=vec![format!("C:/Music/{i}.flac")];
+        e.audio.bits=if i==0 {24}else{16};
+        e.audio.sample_rate=if i==0 {96000}else{44100};
+        e.audio.track=1+(i%3) as u32;
+        e.audio.tracks=14;
+        e.audio.duration_ms=180000;
+        e.quality=e.audio.quality();
+    }
+}
+
+pub fn library_hires(s:&mut App){
+    library_single(s);
+    s.history[0].url="https://tidal.com/track/441821360".into();
+    s.history[0].audio.bits=16;
+    s.history[0].quality="FLAC 16-bit".into();
+    s.toggle_track_inspector(s.history[0].date,s.history[0].files[0].clone());
+}
+
+pub fn library_upgrade(s:&mut App) {
+    library_albums(s);
+    s.browse.open=false;
+    s.history.swap(3,0);
+    s.toggle_track_inspector(s.history[0].date,s.history[0].files[0].clone());
+    s.browse.upgrade=Some(crate::library::upgrade::Upgrade{target:s.history[0].files[0].clone(),source:s.history[3].files[0].clone()});
+}
+
+pub fn tag_editor(s:&mut App){
+    library_single(s);
+    s.editor.files=s.history[0].files.clone();
+    s.editor.original=["Golden","HUNTR/X","KPop Demon Hunters","Various Artists","2025","Pop","1","1","14",""].map(String::from).into();
+    s.editor.draft=s.editor.original.iter().map(TextEdit::new).collect();
+}
+
+pub fn art_editor(s:&mut App){
+    tag_editor(s);s.editor.tab=1;
+}
+
+pub fn gain_editor(s:&mut App){
+    tag_editor(s);s.editor.tab=2;s.editor.album_gain=true;
+}
+
+pub fn mini_player(s:&mut App) {
+    library_albums(s);
+    s.browse.open=false;
+    s.play_file(&s.history[0].files[0].clone());
+    s.seek_audio(64.);
+}
+
+pub fn library_grid(s:&mut App){
+    library_albums(s);
+    s.browse.grid=true;
+}
+
+pub fn library_scanning(s: &mut App) {
+    library(s);
+    s.scanning = true;
+}
+
+pub fn library_local_lyrics(s: &mut App) {
+    library(s);
+    s.history[0].verification = Some("Audio checksum verified".into());
+    let file = s.history[0].files[0].clone();
+    s.history.truncate(1);
+    s.library_files.insert(file.clone(), crate::library::SidecarInfo {
+        exists: true,
+        sidecars: vec![("LRC".into(), file.replace(".flac", ".lrc"))],
+    });
+    s.track_inspector = Some((s.history[0].date, file.clone()));
+    s.track_specs.insert(file.clone(), Some(crate::library::TrackSpecs {
+        path: file, size_bytes: 28_420_000, sample_rate: Some(48_000), bits_per_sample: Some(24),
+        channels: Some(2), duration_secs: Some(194), ..Default::default()
+    }));
+}
+
 pub fn library_batch(s: &mut App) {
     library_lookups(s);
     s.history[0].files = vec!["C:/Users/you/Music/Flacora/HUNTR_X - Golden (Tidal).flac".into()];
@@ -395,6 +496,31 @@ pub fn catalog_results(s: &mut App) {
             },
         ],
     });
+}
+
+pub fn catalog_collection(s:&mut App) {
+    catalog_results(s);
+    s.catalog.fixture_collection("https://www.deezer.com/playlist/1234567");
+    let result=s.catalog.result.as_mut().unwrap();
+    result.title="Road Trip".into();
+    result.items.truncate(1);
+    result.next=None;
+    for (i,title) in ["How It's Done","Takedown","Soda Pop"].iter().enumerate() {
+        result.items.push(crate::catalog::Item {kind:crate::catalog::Kind::Track,title:title.to_string(),
+            detail:"HUNTR/X".into(),url:format!("https://www.deezer.com/track/{}",i+100),artwork:None});
+    }
+    s.history[0].source_url=result.items[0].url.clone();
+    s.history[1].url=result.items[2].url.clone();
+    s.save_later(1);
+}
+
+pub fn catalog_saved(s:&mut App) {
+    catalog_collection(s);
+    s.collect_catalog(crate::catalog::shelf::Action::Save);
+    s.remember_query("Golden");
+    s.info=None;
+    s.catalog.shelf.open=true;
+    s.catalog.shelf.tab=1;
 }
 
 pub fn catalog_idle(s: &mut App) {
@@ -493,6 +619,12 @@ pub fn lookup_queue(s: &mut App) {
     job.saved.push(job.lookup_file.as_ref().unwrap().with_extension("lrc").to_string_lossy().into_owned());
 }
 
+pub fn embedded_lyrics_queue(s: &mut App) {
+    lookup_queue(s);
+    s.jobs[0].lyrics.embed = true;
+    s.jobs[0].lyrics_outcome = Some(crate::lyrics::Outcome::Embedded);
+}
+
 /// Installed extensions across all categories, including Athena's live services.
 pub fn extensions_page(s: &mut App) {
     *s = app();
@@ -506,6 +638,15 @@ pub fn extensions_page(s: &mut App) {
 }
 
 /// Newer versions are fixture data; the public Gist is never modified.
+pub fn extension_details(s:&mut App) {
+    extension_updates_available(s);
+    s.extension_details=Some("apollo".into());
+    s.extension_versions.notes.insert("apollo".into(),"Improved progress reporting and reliability on interrupted transfers.".into());
+    s.settings.stats.insert("apollo".into(),crate::management::Stats{passed:19,failed:1,speed_sum:40*1024*1024,transfers:10});
+    s.settings.disabled.insert("hermes".into());
+    s.installed.iter_mut().find(|i|i.manifest.id=="apollo").unwrap().manifest.sha256=Some(Default::default());
+}
+
 pub fn extension_updates_available(s: &mut App) {
     extensions_page(s);
     let versions = crate::extension_updates::parse(br#"{"schema_version":1,"extensions":{"hermes":{"version":"1.0.3"},"apollo":{"version":"1.1.0"},"nereus":{"version":"1.0.2"}}}"#).unwrap();
@@ -643,6 +784,7 @@ pub fn settings_customized(s: &mut App) {
     s.settings.layout = crate::output::Layout {
         filename: crate::output::Filename::TitleArtist,
         folders: crate::output::Folders::ArtistAlbum,
+        template: String::new(),
     };
     s.settings.theme = Theme::Dark;
     s.settings.theme_preset = ThemePreset::Stone;
@@ -674,7 +816,12 @@ pub fn settings_update_available(s: &mut App) {
 
 pub fn output_settings(s: &mut App) {
     settings(s);
-    s.settings.layout = crate::output::Layout { filename: crate::output::Filename::TitleArtist, folders: crate::output::Folders::ArtistAlbum };
+    s.settings.layout = crate::output::Layout { filename: crate::output::Filename::TitleArtist, folders: crate::output::Folders::ArtistAlbum, template: String::new() };
+}
+
+pub fn template_settings(s: &mut App) {
+    settings(s);
+    s.set_output_layout(crate::output::Layout {filename: crate::output::Filename::Custom, ..Default::default()});
 }
 
 pub fn numbered_output_settings(s: &mut App) {
@@ -682,12 +829,20 @@ pub fn numbered_output_settings(s: &mut App) {
     s.settings.layout = crate::output::Layout {
         filename: crate::output::Filename::NumberedArtistTitle,
         folders: crate::output::Folders::TrackArtistAlbum,
+        template: String::new(),
     };
 }
 
 pub fn auto_tag_available_settings(s: &mut App) {
     settings(s);
     s.installed.push(installed("tidal-web"));
+}
+
+pub fn lyrics_settings(s: &mut App) {
+    auto_tag_settings(s);
+    s.installed.extend(["lrclib", "musixmatch"].map(installed));
+    s.settings.lyrics.provider = Some("lrclib".into());
+    s.settings.lyrics.embed = true;
 }
 
 pub fn auto_tag_settings(s: &mut App) {

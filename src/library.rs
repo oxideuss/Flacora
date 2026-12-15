@@ -1,5 +1,13 @@
-//! Download history (`history.json`) and the cover art cache (`covers/`).
+//! Local library and cover art cache.
 //! Blocking; background threads only.
+
+mod database;
+pub mod collection;
+pub mod browse;
+pub mod upgrade;
+pub mod editor;
+pub mod tags;
+pub use database::{Database, load};
 
 use crate::store::{self, Paths};
 use serde::{Deserialize, Serialize};
@@ -19,7 +27,7 @@ pub struct SidecarInfo {
 }
 
 /// Checks whether each audio file exists on disk and discovers sibling sidecar files
-/// (`.lrc`, `.ttml`, `.srt`, `.json`) in one directory scan per unique parent folder.
+/// (`.lrc`, `.ttml`, `.srt`, `.txt`, `.json`) in one directory scan per unique parent folder.
 pub fn inspect_files(audio_paths: &[String]) -> BTreeMap<String, SidecarInfo> {
     let mut dir_cache: BTreeMap<PathBuf, Vec<(String, &'static str, PathBuf)>> = BTreeMap::new();
     let mut results = BTreeMap::new();
@@ -81,6 +89,8 @@ fn sidecar_label(path: &Path) -> Option<&'static str> {
         Some("LRC")
     } else if ext.eq_ignore_ascii_case("ttml") {
         Some("TTML")
+    } else if ext.eq_ignore_ascii_case("txt") {
+        Some("TXT")
     } else if ext.eq_ignore_ascii_case("srt") {
         Some("SRT")
     } else if ext.eq_ignore_ascii_case("json") {
@@ -100,6 +110,7 @@ pub struct TrackSpecs {
     pub channels: Option<u8>,
     pub duration_secs: Option<u64>,
     pub cover_summary: Option<String>,
+    pub embedded_lyrics: bool,
     pub tags: Vec<(String, String)>,
 }
 
@@ -116,6 +127,7 @@ pub fn read_track_specs(path: &Path) -> Option<TrackSpecs> {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("flac"))
         && let Ok(tag) = metaflac::Tag::read_from_path(path)
     {
+        specs.embedded_lyrics = crate::lyrics::has_lyrics(&tag);
         if let Some(info) = tag.get_streaminfo() {
             specs.sample_rate = Some(info.sample_rate);
             specs.bits_per_sample = Some(info.bits_per_sample);
@@ -147,6 +159,8 @@ pub fn read_track_specs(path: &Path) -> Option<TrackSpecs> {
             ("DISCNUMBER", "Disc"),
             ("GENRE", "Genre"),
             ("ISRC", "ISRC"),
+            ("REPLAYGAIN_TRACK_GAIN", "Track Gain"),
+            ("REPLAYGAIN_ALBUM_GAIN", "Album Gain"),
         ] {
             if let Some(values) = tag.get_vorbis(key) {
                 let joined: Vec<&str> = values.map(str::trim).filter(|v| !v.is_empty()).collect();
@@ -159,12 +173,18 @@ pub fn read_track_specs(path: &Path) -> Option<TrackSpecs> {
     Some(specs)
 }
 
-/// History entries kept on disk.
-pub const LIMIT: usize = 500;
 const MAX_COVER: u64 = 10 << 20;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Entry {
+    #[serde(default)]
+    pub verification:Option<String>,
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default)]
+    pub audio: collection::Audio,
+    #[serde(default)]
+    pub favorite: bool,
     pub title: String,
     pub artist: String,
     #[serde(default)]
@@ -208,32 +228,29 @@ pub fn is_audio_file(path: &str) -> bool {
     })
 }
 
-pub fn load(paths: &Paths) -> Vec<Entry> {
-    let history_path = paths.history();
-    let Ok(text) = fs::read_to_string(&history_path) else {
-        return Vec::new();
-    };
-    match serde_json::from_str(&text) {
-        Ok(entries) => entries,
-        Err(_) => {
-            store::backup_corrupt(&history_path);
-            Vec::new()
-        }
-    }
-}
-
-/// Newest first, at most `LIMIT` entries.
-pub fn save(paths: &Paths, entries: &[Entry]) -> Result<(), String> {
-    store::with_lock(paths, || {
-        fs::create_dir_all(&paths.root).map_err(|e| e.to_string())?;
-        let kept = &entries[..entries.len().min(LIMIT)];
-        let json = serde_json::to_string_pretty(kept).map_err(|e| e.to_string())?;
-        store::write_atomic(&paths.history(), json.as_bytes())
-    })
-}
-
-/// Exports library entries to CSV (`.csv`) or pretty JSON (all other extensions).
+/// Exports library entries in the supplied order.
 pub fn export_entries(path: &Path, entries: &[Entry]) -> Result<usize, String> {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m3u8")) {
+        let mut playlist = String::from("#EXTM3U\n");
+        let mut count = 0;
+        for track in entries {
+            let Some(file) = track.flac_file() else { continue };
+            let audio = std::path::absolute(file).map_err(|e| e.to_string())?;
+            if !audio.is_file() { continue; }
+            let name = path.parent().and_then(|dir| audio.strip_prefix(dir).ok()).unwrap_or(&audio);
+            let name = name.to_string_lossy();
+            if name.contains(['\n', '\r']) { return Err("Playlist paths cannot contain newlines".into()); }
+            let label = format!("{} - {}", track.artist, track.title).replace(['\n', '\r'], " ");
+            playlist.push_str(&format!("#EXTINF:-1,{label}\n"));
+            if name.starts_with('#') { playlist.push_str("./"); }
+            playlist.push_str(&name);
+            playlist.push('\n');
+            count += 1;
+        }
+        if count == 0 { return Err("No available FLAC files to export".into()); }
+        store::write_atomic(path, playlist.as_bytes())?;
+        return Ok(count);
+    }
     let is_csv = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"));
@@ -414,7 +431,7 @@ mod tests {
         assert!(read_cover(&paths, &outside.to_string_lossy()).is_none());
 
         fs::write(paths.history(), "{not json").unwrap();
-        assert!(load(&paths).is_empty());
+        assert!(load(&paths).unwrap().1.is_empty());
         assert!(paths.root.join("history.json.corrupt").is_file());
     }
 
@@ -428,6 +445,7 @@ mod tests {
         let missing = dir.path().join("Missing.flac");
         fs::write(&track, b"fLaC").unwrap();
         fs::write(&lrc, b"[00:01.00] hi").unwrap();
+        fs::write(track.with_extension("txt"), b"Plain lyrics").unwrap();
         fs::write(&unrelated, b"[00:02.00] other").unwrap();
         fs::write(&meta, b"{}").unwrap();
 
@@ -436,7 +454,7 @@ mod tests {
         let info = inspect_files(&[track_s.clone(), missing_s.clone()]);
         assert!(info[&track_s].exists);
         let labels: Vec<&str> = info[&track_s].sidecars.iter().map(|(l, _)| l.as_str()).collect();
-        assert_eq!(labels, ["LRC", "Meta"]);
+        assert_eq!(labels, ["LRC", "Meta", "TXT"]);
         assert_eq!(info[&track_s].sidecars[0].1, lrc.to_string_lossy());
         assert!(!info[&missing_s].exists);
         assert!(info[&missing_s].sidecars.is_empty());
@@ -452,6 +470,10 @@ mod tests {
     fn export_entries_writes_escaped_csv_and_valid_json() {
         let dir = tempfile::tempdir().unwrap();
         let entries = vec![Entry {
+            verification: None,
+            source_url: String::new(),
+            audio: Default::default(),
+            favorite: false,
             title: "Song, \"Live\"".into(),
             artist: "HUNTR/X".into(),
             album: "OST".into(),

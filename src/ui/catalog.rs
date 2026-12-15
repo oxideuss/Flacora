@@ -1,4 +1,5 @@
 use super::theme::FLACORA;
+mod shelf;
 use super::{theme::Kit, widgets::{self, card}};
 use crate::{app::{App, Page}, catalog::{Item, Kind, ResultPage}, icons, services};
 use rune::{Cursor, El, GrowthSpec, Icon, ScrollPos, SurfaceFit, Tx, col, el, icon, row, text};
@@ -10,7 +11,12 @@ fn provider_display_name(name: &str) -> &str {
 }
 
 pub fn page(s: &App, k: &'static Kit) -> El {
-    let head = widgets::page_title(k, "Catalog", Vec::new());
+    let saved=widgets::button(k,"catalog-saved",if s.catalog.shelf.open{"Back to Catalog"}else{"Saved"},Some(&icons::CLOCK),
+        ButtonVariant::Outline,|s:&mut App|s.catalog.shelf.open = !s.catalog.shelf.open);
+    let head = widgets::page_title(k, "Catalog", vec![saved]);
+    if s.catalog.shelf.open {
+        return widgets::page("catalog-page").child(head).child(shelf::panel(s,k));
+    }
     let providers: Vec<_> = s.catalog_providers().collect();
     let body = if !s.loaded {
         row()
@@ -155,6 +161,9 @@ fn results(s: &App, k: &'static Kit, result: &ResultPage) -> El {
             |s: &mut App| s.catalog_more()).self_center());
     }
     let mut content = col().key("catalog-result-page").w_full().grow(1.0).min_h(0.0).gap(FLACORA.spacing.label).child(header);
+    if tracks && s.catalog.collection_url().is_some() {
+        content=content.child(shelf::collection(s,k,result));
+    }
     if !result.note.is_empty() {
         content = content.child(text(result.note.clone()).font(k.ty.small).color(k.c.text_muted).wrap());
     }
@@ -162,11 +171,12 @@ fn results(s: &App, k: &'static Kit, result: &ResultPage) -> El {
     content.child(widgets::page_scroll(k, col().key(key).child(list)))
 }
 
-fn result_rows(_s: &App, k: &'static Kit, result: &ResultPage) -> El {
+fn result_rows(s: &App, k: &'static Kit, result: &ResultPage) -> El {
     if result.items.is_empty() {
         return col().w_full().child(text("No items found.").font(k.ty.body).color(k.c.text_muted).py(FLACORA.spacing.section));
     }
     let count = result.items.len();
+    let existing=s.library_url_set();
     col().key("catalog-rows").w_full().growth(GrowthSpec::default()).virtual_rows(
         count,
         FLACORA.catalog.estimated_row_height,
@@ -186,7 +196,8 @@ fn result_rows(_s: &App, k: &'static Kit, result: &ResultPage) -> El {
             if i > 0 {
                 wrap = wrap.child(Divider::horizontal().build(k));
             }
-            wrap.child(item_row(s, k, i, item))
+            let in_library=item.kind == Kind::Track && existing.contains(&crate::destination::canonical(&item.url));
+            wrap.child(item_row(s, k, i, item, in_library))
         },
     )
 }
@@ -290,10 +301,9 @@ fn item_icon(kind: Kind) -> &'static Icon {
     }
 }
 
-fn item_row(s: &App, k: &Kit, index: usize, item: &Item) -> El {
+fn item_row(s: &App, k: &Kit, index: usize, item: &Item, in_library:bool) -> El {
     let url = item.url.clone();
     let selected = s.catalog.selected.contains(&url);
-    let in_library = item.kind == Kind::Track && s.library_url_set().contains(url.as_str());
     let description = if item.detail.is_empty() { item.kind.label().into() } else { format!("{} · {}", item.kind.label(), item.detail) };
     let art = artwork(s, k, &format!("catalog-artwork-{index}"), item.artwork.as_deref(), item_icon(item.kind), FLACORA.artwork.catalog_row, item.kind == Kind::Artist);
     let info = col().gap(FLACORA.spacing.text).grow(1.0).min_w(0.0)
@@ -322,7 +332,10 @@ fn item_row(s: &App, k: &Kit, index: usize, item: &Item) -> El {
                     .key(format!("catalog-in-library-{index}")),
             );
         }
-        row_el.child(quick).child(action)
+        let saved=s.settings.saved.later.iter().any(|b|b.url==item.url);
+        let later=widgets::icon_button(k,&format!("later-{index}"),if saved{&icons::CHECK}else{&icons::CLOCK},
+            if saved{"Remove from Download Later"}else{"Download Later"}, move |s:&mut App|s.save_later(index));
+        row_el.child(later).child(quick).child(action)
     } else {
         let cue = row().gap(FLACORA.spacing.small).center_y().px(FLACORA.spacing.label).a11y_hidden()
             .child(text("Open").font(k.ty.small_medium).color(k.c.text_muted))

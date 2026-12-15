@@ -11,12 +11,29 @@ use crate::services;
 use rune::{Cursor, El, GrowthSpec, Tx, col, el, icon, row, text};
 use crate::astryx::{ButtonVariant, Collapsible, ControlSize, Divider, IconButton, IconButtonVariant, SegmentedControl, Spinner, TextInput};
 use std::{borrow::Cow, rc::Rc};
+mod browse;
+mod editor;
 
-pub fn page(s: &App, k: &'static Kit) -> El {
+pub fn page(s: &App, k: &'static Kit, overlays:&mut Vec<El>) -> El {
+    if !s.editor.files.is_empty() {return editor::page(s,k);}
+    if let Some(plan)=&s.browse.upgrade {
+        let cancel=widgets::button(k,"cancel-upgrade","Keep Original",None,ButtonVariant::Neutral,|s:&mut App|s.browse.upgrade=None);
+        let confirm=widgets::button(k,"confirm-upgrade","Replace FLAC",Some(&icons::ARROW_UP),ButtonVariant::Danger,App::confirm_upgrade);
+        let detail=format!("Replace {} with {} including its tags and artwork? The original will be saved as {}. The higher-resolution copy stays in place.",plan.target,plan.source,plan.backup().display());
+        overlays.push(widgets::confirmation_dialog(k,"upgrade","Upgrade this 16-bit FLAC?",detail,"cancel-upgrade",cancel,confirm));
+    }
     let mut actions = Vec::new();
+    if s.loaded {
+        actions.push(IconButton::new(&icons::FOLDER)
+            .variant(IconButtonVariant::Ghost).control_size(ControlSize::Large)
+            .label("Scan Folder").help("Add FLAC files from a folder and its subfolders")
+            .disabled(s.scanning).on_press_tx(App::pick_scan_folder).build(k).key("scan-folder"));
+    }
     let missing_count = s.history.iter().filter(|entry| s.entry_is_missing(entry)).count();
     let has_lyrics_count = s.history.iter().filter(|entry| s.entry_has_lyrics(entry)).count();
     if !s.history.is_empty() {
+        actions.push(widgets::icon_button(k, "library-view", &icons::LAYOUT_GRID, "View and Filter Library",
+            |s:&mut App| s.browse.open = !s.browse.open).expanded(s.browse.open));
         let mut search = TextInput::new(&s.search)
             .placeholder("Search the Library")
             .leading_icon(&icons::SEARCH)
@@ -34,7 +51,7 @@ pub fn page(s: &App, k: &'static Kit) -> El {
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Large)
                 .label("Export Library")
-                .help("Export Library to CSV or JSON")
+                .help("Export Library to CSV, M3U8 or JSON")
                 .on_press_tx(App::export_library)
                 .build(k)
                 .key("library-export"),
@@ -70,18 +87,28 @@ pub fn page(s: &App, k: &'static Kit) -> El {
             k,
             "library-empty",
             &icons::LIBRARY,
-            "No Downloads Yet",
-            "Finished downloads are listed here with their artwork, so you can play them or find them again.",
+            "No Tracks Yet",
+            "Download music or use Scan Folder to add an existing FLAC collection.",
             Some(widgets::button(k, "go-downloads", "Start Downloading", Some(&icons::DOWNLOAD), ButtonVariant::Submit, |s: &mut App| {
                 s.page = Page::Downloads
             })),
         )
+    } else if s.browse.grid && !entries.is_empty() {
+        browse::grid(s,k,&entries)
     } else {
         list(s, k, entries)
     };
     let mut page = widgets::page("library-page").child(head);
+    if s.scanning {
+        page = page.child(row().key("library-scanning").role("status").gap(FLACORA.spacing.inline).center_y()
+            .child(Spinner::new().size(FLACORA.spinner.inline).build(k))
+            .child(text("Scanning for FLAC files…").font(k.ty.body).color(k.c.text_muted)));
+    }
     if s.loaded && s.history.len() > 1 {
         page = page.child(toolbar(s, k));
+    }
+    if s.browse.open && !s.history.is_empty() {
+        page = page.child(browse::filters(s,k));
     }
     if s.loaded && !s.history.is_empty() && (missing_count > 0 || has_lyrics_count > 0) {
         page = page.child(status_toolbar(s, k, missing_count, has_lyrics_count));
@@ -170,7 +197,7 @@ fn status_toolbar(s: &App, k: &Kit, missing_count: usize, has_lyrics_count: usiz
 
 fn batch_bar(s: &App, k: &Kit) -> El {
     let selected_count = s.library_selected.len();
-    let has_lookups = s.installed.iter().any(|i| i.manifest.supports_lookup());
+    let has_lookups = s.enabled_extensions().any(|i| i.manifest.supports_lookup());
     let mut top = row()
         .w_full()
         .gap(FLACORA.spacing.inline)
@@ -193,14 +220,8 @@ fn batch_bar(s: &App, k: &Kit) -> El {
             App::select_visible_library,
         ));
     if selected_count > 0 {
-        top = top.child(widgets::button(
-            k,
-            "library-clear-selection",
-            "Clear",
-            Some(&icons::X),
-            ButtonVariant::Ghost,
-            App::clear_library_selection,
-        ));
+        top=top.child(widgets::button(k,"edit-selected","Edit",Some(&icons::TAG),ButtonVariant::Outline,|s:&mut App|s.edit_tracks(None)));
+        top = top.child(widgets::icon_button(k, "library-clear-selection", &icons::X, "Clear Selection", App::clear_library_selection));
         if has_lookups {
             top = top.child(
                 widgets::button(
@@ -217,11 +238,11 @@ fn batch_bar(s: &App, k: &Kit) -> El {
         top = top.child(widgets::button(
             k,
             "library-batch-remove",
-            "Remove Selected",
+            "Remove",
             Some(&icons::TRASH_2),
             ButtonVariant::Danger,
             App::remove_selected_entries,
-        ));
+        ).label("Remove Selected"));
     }
     top = top.child(widgets::button(
         k,
@@ -235,7 +256,7 @@ fn batch_bar(s: &App, k: &Kit) -> El {
     let mut content = col().w_full().gap(FLACORA.spacing.inline).child(top);
     if s.library_batch_lookup_open && selected_count > 0 {
         let mut buttons = row().w_full().gap(FLACORA.spacing.label).center_y().flex_wrap();
-        for item in s.installed.iter().filter(|i| i.manifest.supports_lookup() && i.manifest.tag_writer_update().is_none()) {
+        for item in s.enabled_extensions().filter(|i| i.manifest.supports_lookup() && i.manifest.tag_writer_update().is_none()) {
             let id = item.manifest.id.clone();
             let label = item.manifest.name.strip_suffix(" Web").unwrap_or(&item.manifest.name);
             let disabled = s.importing > 0 || s.removing.contains(&id);
@@ -265,16 +286,18 @@ fn batch_bar(s: &App, k: &Kit) -> El {
     card(k, "library-batch-bar", content)
 }
 
-fn list(_s: &App, k: &'static Kit, entries: Vec<(usize, &Entry)>) -> El {
+fn list(s: &App, k: &'static Kit, entries: Vec<(usize, &Entry)>) -> El {
     if entries.is_empty() {
         let clear = widgets::button(k, "library-clear-filters", "Clear Filters", Some(&icons::X), ButtonVariant::Outline, |s: &mut App| {
             s.search = rune::TextEdit::default();
             s.library_service = None;
             s.library_status_filter = LibraryStatusFilter::All;
+            s.browse.clear();
         });
         return widgets::empty_state(k, "library-no-match", &icons::SEARCH, "No Matches", "Nothing in the library matches that search.", Some(clear));
     }
     let now = now();
+    let headings = browse::headings(s,&entries);
     let indices: Rc<Vec<usize>> = Rc::new(entries.into_iter().map(|(index, _)| index).collect());
     let key_indices = indices.clone();
     let build_indices = indices.clone();
@@ -294,6 +317,9 @@ fn list(_s: &App, k: &'static Kit, entries: Vec<(usize, &Entry)>) -> El {
             let mut wrap = col().w_full();
             if position > 0 {
                 wrap = wrap.child(Divider::horizontal().build(k));
+            }
+            if let Some(label) = headings.get(&position) {
+                wrap = wrap.child(browse::heading(k,index,label));
             }
             wrap.child(entry_row(s, k, index, entry, now))
         },
@@ -355,7 +381,7 @@ fn entry_row(s: &App, k: &Kit, index: usize, entry: &Entry, now: u64) -> El {
     }
     let meta = meta.child(source_icon(s, k, entry));
     let mut actions = row().gap(FLACORA.spacing.tight).center_y();
-    let has_lookups = s.installed.iter().any(|i| i.manifest.supports_lookup());
+    let has_lookups = s.enabled_extensions().any(|i| i.manifest.supports_lookup());
     let lookup_target = entry.flac_file().filter(|_| has_lookups && !missing).map(|file| (entry.date, file.to_owned()));
     let lookup_open = lookup_target.is_some() && lookup_target == s.lookup_picker;
     let inspect_target = entry.main_file().filter(|_| !missing).map(|file| (entry.date, file.to_owned()));
@@ -394,16 +420,21 @@ fn entry_row(s: &App, k: &Kit, index: usize, entry: &Entry, now: u64) -> El {
             ));
         } else {
             actions = actions.child(
-                widgets::icon_button(k, &format!("play-entry-{index}"), &icons::PLAY, "Play", move |s: &mut App| s.open(&play))
+                widgets::icon_button(k, &format!("play-entry-{index}"), &icons::PLAY, "Play", move |s: &mut App| s.play_file(&play))
                     .disabled(missing),
             );
         }
-        actions = actions.child(
-            widgets::icon_button(k, &format!("reveal-entry-{index}"), &icons::FOLDER, "Show in Folder", move |s: &mut App| {
-                s.reveal(&reveal)
-            })
-            .disabled(missing),
-        );
+        if missing {
+            let key = App::entry_selection_key(entry);
+            actions = actions.child(IconButton::new(&icons::FOLDER)
+                .variant(IconButtonVariant::Ghost).control_size(ControlSize::Small)
+                .label("Locate Missing FLAC").help("Locate Missing FLAC")
+                .on_press_tx(move |s: &mut App, tx| s.relocate(key.clone(), tx))
+                .build(k).key(format!("locate-entry-{index}")));
+        } else {
+            actions = actions.child(widgets::icon_button(k, &format!("reveal-entry-{index}"), &icons::FOLDER, "Show in Folder",
+                move |s: &mut App| s.reveal(&reveal)));
+        }
     }
     actions = actions.child(widgets::danger_icon_button(k, &format!("remove-entry-{index}"), &icons::X, "Remove from Library", move |s: &mut App| {
         s.remove_entry(index)
@@ -477,6 +508,8 @@ fn track_inspector_panel(s: &App, k: &Kit, index: usize, entry: &Entry, file: &s
             .child(text(value).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
     };
     details = details.child(spec_row("File", file.to_owned()));
+    if let Some(summary)=&entry.verification{details=details.child(spec_row("Verification",summary.clone()));}
+    details = details.child(browse::track_actions(s,k,index,entry));
     match s.track_specs.get(file) {
         None => {
             details = details.child(
@@ -518,6 +551,28 @@ fn track_inspector_panel(s: &App, k: &Kit, index: usize, entry: &Entry, file: &s
             details = details.child(spec_row("Audio", format_parts.join(" · ")));
             if let Some(cover) = &specs.cover_summary {
                 details = details.child(spec_row("Artwork", cover.clone()));
+            }
+            if specs.embedded_lyrics {
+                details = details.child(spec_row("Lyrics", "Embedded in FLAC".into()).key(format!("embedded-lyrics-{index}")));
+            } else if entry.flac_file() == Some(file) && let Some(info) = s.library_files.get(file) {
+                let mut buttons = row().gap(FLACORA.spacing.inline).center_y().flex_wrap();
+                let mut available = false;
+                for (format, path) in &info.sidecars {
+                    if !matches!(format.as_str(), "LRC" | "TTML" | "TXT") { continue; }
+                    let audio = file.to_owned();
+                    let lyrics = path.clone();
+                    let busy = std::path::absolute(&audio).is_ok_and(|path| s.pending_writes.contains(&path));
+                    let key = format!("embed-{index}-{}", format.to_lowercase());
+                    buttons = buttons.child(widgets::button(k, &key, &format!("Embed {format}"), Some(&icons::MIC_VOCAL),
+                        ButtonVariant::Neutral, move |s: &mut App| s.embed_local_lyrics(&audio, &lyrics))
+                        .disabled(busy).help("Copy lyrics into the FLAC and keep the separate file."));
+                    available = true;
+                }
+                if available {
+                    details = details.child(row().w_full().gap(FLACORA.spacing.inline).center_y()
+                        .child(text("Lyrics").font(k.ty.small_medium).color(k.c.text_muted).w(FLACORA.library.lookup_label_width))
+                        .child(buttons));
+                }
             }
             if !entry.extension.is_empty() {
                 details = details.child(spec_row("Downloaded With", entry.extension.clone()));
@@ -566,7 +621,7 @@ fn lookup_providers(s: &App, k: &Kit, index: usize) -> El {
     let mut json = Vec::new();
     let mut metadata = Vec::new();
     let mut updates = Vec::new();
-    for item in s.installed.iter().filter(|item| item.manifest.supports_lookup()) {
+    for item in s.enabled_extensions().filter(|item| item.manifest.supports_lookup()) {
         let id = item.manifest.id.clone();
         let key = format!("lookup-{index}-{id}");
         let label = item.manifest.name.strip_suffix(" Web").unwrap_or(&item.manifest.name);

@@ -30,6 +30,28 @@ fn tap(rt: &mut Runtime<App>, key: &str) {
 }
 
 #[test]
+fn schedule_controls_are_explicit_and_the_batch_summary_counts_skips(){
+    let mut rt=runtime_at(fixtures::queue_schedule,(1200.,920.));
+    assert!(rt.find("scheduled").is_some());
+    tap(&mut rt,"start-now");
+    assert!(rt.state.automation.start.is_none());
+    assert!(!rt.state.queue_paused);
+    tap(&mut rt,"queue-after/segment2");
+    assert_eq!(rt.state.automation.after,crate::automation::After::Folder);
+    tap(&mut rt,"speed-limit/segment4");
+    assert_eq!(rt.state.settings.speed_limit,2048);
+    tap(&mut rt,"set-schedule");
+    assert!(rt.state.automation.start.is_some());
+    rt.state.apply(crate::app::Msg::Space(Some(128*1024*1024)));
+    rt.invalidate();rt.frame(0.);
+    assert!(rt.find("low-space").is_some());
+    rt.state.jobs[0].control.skipped=2;
+    assert_eq!(rt.state.batch_summary(Some(1)).skipped,2);
+    tap(&mut rt,"queue-options");
+    assert!(!rt.state.automation.open);
+}
+
+#[test]
 fn the_sidebar_switches_pages() {
     let mut rt = runtime(fixtures::home);
     for (key, page, marker) in [
@@ -223,7 +245,7 @@ fn pages_stay_centered_and_bounded_when_the_window_resizes() {
             ("nav-downloads", "downloads-page", "composer"),
             ("nav-catalog", "catalog-page", "catalog-empty"),
             ("nav-library", "library-page", "library-list"),
-            ("nav-extensions", "extensions-page", "extension-filters"),
+            ("nav-extensions", "extensions-page", "extension-tools"),
             ("nav-settings", "settings-page", "group-downloads"),
         ] {
             tap(&mut rt, navigation);
@@ -235,6 +257,14 @@ fn pages_stay_centered_and_bounded_when_the_window_resizes() {
             assert!((height - size.1).abs() < 1.0, "{page} uses the available height");
             assert!((component_x - x - crate::astryx::layout::PAGE_INSET).abs() < 1.0, "{component} horizontal inset");
             assert!((component_width - (expected - 2.0 * crate::astryx::layout::PAGE_INSET)).abs() < 1.0, "{component} width");
+            if page=="extensions-page" {
+                let mut right=component_x;
+                for key in ["extension-filters","backup-options","restore-options"] {
+                    let ([left,_,w,_],_)=rt.presented(key).unwrap();
+                    assert!(left>=right-1.0 && left+w<=component_x+component_width+1.0,"{key} at {size:?}");
+                    right=left+w;
+                }
+            }
         }
     }
 }
@@ -419,6 +449,36 @@ fn with_two_resolvers_the_composer_lets_you_pick_one() {
     assert_eq!(rt.state.settings.preferred.get(crate::app::RESOLVER_KEY).map(String::as_str), Some("squigly"));
     tap(&mut rt, "download");
     assert_eq!(rt.state.jobs.last().map(|j| j.extension.manifest.id.as_str()), Some("squigly"));
+}
+
+#[test]
+fn demeter_can_be_chosen_for_qobuz_and_queues_the_selected_quality() {
+    use crate::extensions::{AudioQuality, Fill, command_args};
+    for (index, value, quality) in [
+        (0, "best", AudioQuality::Best),
+        (1, "cd", AudioQuality::Cd),
+        (2, "hires", AudioQuality::Hires),
+    ] {
+        let mut rt = runtime_at(|s| {
+            fixtures::qobuz_downloaders(s);
+            s.settings.preferred.insert("qobuz".into(), "hera".into());
+        }, crate::MIN_WINDOW_SIZE);
+        assert_eq!(rt.state.selected().unwrap().manifest.id, "hera");
+        let position = rt.state.candidates().iter().position(|item| item.manifest.id == "demeter").unwrap();
+        tap(&mut rt, &format!("extension-pick/segment{position}"));
+        assert_eq!(rt.state.settings.preferred["qobuz"], "demeter");
+        for _ in 0..36 { rt.frame(1.0 / 60.0); }
+        if index != 0 {
+            tap(&mut rt, &format!("option-quality/segment{index}"));
+        }
+        tap(&mut rt, "download");
+        let job = &rt.state.jobs[0];
+        assert_eq!(job.extension.manifest.id, "demeter");
+        assert_eq!(job.control.quality, Some(quality));
+        let fill = Fill { url: &job.url, file: "", output: "out", data: "", browser: "" };
+        assert_eq!(command_args(&job.extension.manifest, &fill, &job.picks),
+            [job.url.as_str(), "--output", "out", "--quality", value]);
+    }
 }
 
 #[test]

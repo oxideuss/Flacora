@@ -36,11 +36,15 @@ fn download_layout_and_automatic_tagging_default_for_old_settings_and_persist() 
     let mut settings = load_settings(&paths);
     assert_eq!(settings.layout, crate::output::Layout::default());
     assert!(!settings.auto_tag);
+    assert_eq!(settings.lyrics, crate::lyrics::Preferences::default());
     settings.layout = crate::output::Layout {
         filename: crate::output::Filename::NumberedArtistTitle,
         folders: crate::output::Folders::TrackArtistAlbum,
+        template: String::new(),
     };
     settings.auto_tag = true;
+    settings.lyrics.provider = Some("lrclib".into());
+    settings.lyrics.embed = true;
     save_settings(&paths, &settings).unwrap();
     assert_eq!(load_settings(&paths), settings);
 }
@@ -89,6 +93,24 @@ fn package_with_manifest(dir: &Path, name: &str, manifest: &str, with_exe: bool)
     }
     zip.finish().unwrap();
     path
+}
+
+#[test]
+fn executable_checksums_are_checked_before_replacing_an_install(){
+    let (_guard,paths)=temp_root("checksums");
+    let mut manifest=crate::fixtures::manifest_json("nereus").clone();
+    let exe=manifest["executable"][crate::extensions::platform()].as_str().unwrap().to_owned();
+    use sha2::Digest;
+    manifest["sha256"][&exe]=format!("{:x}",sha2::Sha256::digest(b"not really a program")).into();
+    let package=package_with_manifest(&paths.root,"ok",&manifest.to_string(),true);
+    let installed=install_file(&paths,&package,|_|true).unwrap();
+    verify_binaries(&installed.dir,&installed.manifest).unwrap();
+    manifest["sha256"][&exe]="0".repeat(64).into();
+    let bad=package_with_manifest(&paths.root,"bad",&manifest.to_string(),true);
+    assert!(install_file(&paths,&bad,|_|true).unwrap_err().contains("mismatch"));
+    verify_binaries(&installed.dir,&installed.manifest).unwrap();
+    std::fs::write(installed.executable().unwrap(),b"modified").unwrap();
+    assert!(verify_binaries(&installed.dir,&installed.manifest).is_err());
 }
 
 #[test]

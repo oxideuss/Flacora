@@ -82,6 +82,8 @@ pub struct QueueMetrics {
 
 #[derive(Clone, Copy, Debug)]
 pub struct LibraryMetrics {
+    pub seek_width: f32,
+    pub volume_width: f32,
     pub estimated_row_height: f32,
     pub timestamp_width: f32,
     pub search_width: f32,
@@ -170,6 +172,8 @@ pub const FLACORA: FlacoraMetrics = FlacoraMetrics {
         route_min_height: 30.0,
     },
     library: LibraryMetrics {
+        seek_width: 152.0,
+        volume_width: 80.0,
         estimated_row_height: 65.0,
         timestamp_width: 76.0,
         search_width: 240.0,

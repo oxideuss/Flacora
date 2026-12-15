@@ -125,6 +125,12 @@ pub struct Manifest {
     /// Extra literal arguments for an opaque checkpoint; {checkpoint} must be its own argument.
     #[serde(default)]
     pub resume_args: Vec<String>,
+    #[serde(default)]
+    pub speed_limit:bool,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub sha256:Option<BTreeMap<String,String>>,
+    #[serde(default)]
+    pub changelog:String,
     /// Runs catalog commands independently of a local FLAC lookup.
     #[serde(default)]
     pub catalog: bool,

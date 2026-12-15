@@ -58,12 +58,13 @@ pub use rune_kit::{
 pub use theme::{FAMILY, FONTS, Kit, families, kit};
 pub use widgets::*;
 
-/// A status: the toast palettes.
+/// A status: the toast palettes. `Info` is the neutral one, for news that is neither good nor bad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Success = 0,
     Warning = 1,
     Error = 2,
+    Info = 3,
 }
 
 /// The window's root: the page with overlays (menus, dialogs, toasts) above it.

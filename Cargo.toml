@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "flacora"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2024"
 license = "MIT"
 description = "Flacora: Download tracks in true FLAC from Tidal, Qobuz, Amazon Music & Deezer — no account required."
@@ -13,9 +13,10 @@ description = "Flacora: Download tracks in true FLAC from Tidal, Qobuz, Amazon M
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 httpdate = "1.0"
 md-5 = "0.10.6"
-rune = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d", features = ["tooling", "native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "546198fba313391c6c18072a9392b44876a0f442", features = ["tooling", "native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "546198fba313391c6c18072a9392b44876a0f442" }
 metaflac = "0.2"
+roxmltree = "0.21"
 pollster = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip"] }
 rfd = { version = "0.17", default-features = false }
@@ -29,6 +30,12 @@ symphonia-bundle-flac = "0.6.1"
 symphonia-core = "0.6.1"
 tempfile = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+ebur128 = "0.1.11"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+chrono = "0.4.45"
+fs2 = "0.4.3"
+notify-rust = "4.19.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
@@ -41,12 +48,10 @@ winresource = "0.1"
 
 # Rune's own [patch.crates-io] at the same rev: Cargo doesn't inherit a dependency's patches.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "546198fba313391c6c18072a9392b44876a0f442" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "546198fba313391c6c18072a9392b44876a0f442" }
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "546198fba313391c6c18072a9392b44876a0f442" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "546198fba313391c6c18072a9392b44876a0f442" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "546198fba313391c6c18072a9392b44876a0f442" }
 # Retain Rune's patched Naga in Cargo.lock: cargo update -p naga --precise 30.0.1.
-naga = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "546198fba313391c6c18072a9392b44876a0f442" }

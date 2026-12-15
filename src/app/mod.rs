@@ -101,7 +101,7 @@ pub(crate) enum SaveState {
 }
 
 pub enum Msg {
-    Loaded { installed: Vec<Installed>, settings: Settings, history: Vec<Entry>, queue: Result<crate::queue::Loaded, String> },
+    Loaded { installed: Vec<Installed>, settings: Box<Settings>, history: Result<(library::Database, Vec<Entry>), String>, queue: Result<crate::queue::Loaded, String> },
     PackagesPicked(Vec<PathBuf>),
     /// A package file was installed (or refused).
     Imported(PathBuf, Result<Box<Installed>, String>),
@@ -111,6 +111,9 @@ pub enum Msg {
     UpdateChecked(Option<updates::Release>),
     ManualUpdateChecked(Result<Option<updates::Release>, String>),
     ExtensionVersionsChecked(Result<Versions, String>),
+    ExtensionBackup(Result<(),String>),
+    ReadBackup(Result<Box<crate::management::Backup>,String>),
+    Checksum(Result<String,String>),
     ExtensionStatus { id: String, check: u64, status: ExtensionStatus },
     SettingsSaved(Result<(), String>),
     HistorySaved(Result<(), String>),
@@ -118,16 +121,24 @@ pub enum Msg {
     QueueLoaded(Result<crate::queue::Loaded, String>),
     Job(u64, JobEvent),
     JobStaging(u64, tempfile::TempDir),
+    Space(Option<u64>),
     Catalog(u64, JobEvent),
     CatalogArtwork(String, Option<Vec<u8>>),
-    RecoveryFinished(u64, Result<Vec<String>, crate::protocol::Failure>),
+    RecoveryFinished(u64, Result<(Vec<String>,String,u64), crate::protocol::Failure>),
     JobValidated(u64, Result<Vec<String>, String>),
+    LyricsSaved(u64, Vec<String>, Result<crate::lyrics::Outcome, String>),
+    LocalLyrics(String, Result<crate::lyrics::Outcome, String>),
     TagsWritten(u64, Result<library::TaggedTrack, String>),
     /// Cover art for a job: the cached file and its bytes.
     JobCover(u64, PathBuf, Vec<u8>),
     /// Bytes of a cached cover, for the history (`None` when the file could not be read).
     Image(String, Option<Vec<u8>>),
     LibraryFiles(u64, BTreeMap<String, library::SidecarInfo>),
+    ScanFinished(library::collection::Scan),
+    Editor(Box<library::editor::Event>),
+    Upgraded(String, Result<Box<Entry>, String>),
+    Relocated((u64, String), Result<Box<Entry>, String>),
+    AudioIndexed(Vec<(String, library::collection::Audio)>),
     TrackSpecs(String, Option<library::TrackSpecs>),
     LibraryExported(Result<(PathBuf, usize), String>),
     Error(String),
@@ -166,8 +177,11 @@ pub struct App {
     pub(crate) batch_destination: Option<(String, &'static services::Service)>,
     pub(crate) batch_manual: Option<String>,
     pub search: TextEdit,
+    pub template_draft: TextEdit,
     pub catalog: crate::catalog::Catalog,
     pub flac_checker: crate::flac_checker::Checker,
+    pub player: Option<crate::player::Playback>,
+    pub volume: f32,
     pub loaded: bool,
     pub settings: Settings,
     pub settings_picker_open: Option<&'static str>,
@@ -178,8 +192,15 @@ pub struct App {
     pub queue_paused: bool,
     pub queue_filter: QueueFilter,
     pub queue_menu_open: bool,
+    pub automation: crate::automation::Tools,
     pub history: Vec<Entry>,
+    pub(crate) library_db: Option<library::Database>,
+    pub(crate) library_revision: u64,
     pub library_sort: LibrarySort,
+    pub scanning: bool,
+    pub browse: library::browse::Browse,
+    pub editor: library::editor::Editor,
+    pub(crate) indexing: BTreeSet<String>,
     pub library_service: Option<String>,
     pub library_status_filter: LibraryStatusFilter,
     pub library_select_mode: bool,
@@ -190,7 +211,10 @@ pub struct App {
     pub lookup_picker: Option<(u64, String)>,
     pub track_inspector: Option<(u64, String)>,
     pub track_specs: BTreeMap<String, Option<library::TrackSpecs>>,
+    pub pending_writes: BTreeSet<PathBuf>,
     pub extension_settings: Option<String>,
+    pub extension_details:Option<String>,
+    pub restore_extensions:Option<Box<crate::management::Backup>>,
     pub extension_status_details: Option<String>,
     pub extension_filter: Option<extensions::Kind>,
     pub(crate) settings_save: SaveState,
@@ -252,8 +276,11 @@ impl Default for App {
             batch_destination: None,
             batch_manual: None,
             search: TextEdit::default(),
+            template_draft: TextEdit::default(),
             catalog: crate::catalog::Catalog::default(),
             flac_checker: crate::flac_checker::Checker::default(),
+            player: None,
+            volume: 0.7,
             loaded: false,
             settings: Settings::default(),
             settings_picker_open: None,
@@ -264,8 +291,15 @@ impl Default for App {
             queue_paused: false,
             queue_filter: QueueFilter::All,
             queue_menu_open: false,
+            automation: Default::default(),
             history: Vec::new(),
+            library_db: None,
+            library_revision: 0,
             library_sort: LibrarySort::Newest,
+            scanning: false,
+            browse: Default::default(),
+            editor: Default::default(),
+            indexing: BTreeSet::new(),
             library_service: None,
             library_status_filter: LibraryStatusFilter::All,
             library_select_mode: false,
@@ -276,7 +310,10 @@ impl Default for App {
             lookup_picker: None,
             track_inspector: None,
             track_specs: BTreeMap::new(),
+            pending_writes: BTreeSet::new(),
             extension_settings: None,
+            extension_details:None,
+            restore_extensions:None,
             extension_status_details: None,
             extension_filter: None,
             settings_save: SaveState::Idle,
@@ -294,7 +331,7 @@ impl Default for App {
             tools: None,
             available_update: None,
             checking_app_update: false,
-            extension_versions: Versions::new(),
+            extension_versions: Versions::default(),
             extension_update_check: CheckState::Idle,
             extension_update_error: None,
             extension_status: BTreeMap::new(),
@@ -334,8 +371,8 @@ impl Drop for App {
         if self.settings_save != SaveState::Idle {
             let _ = store::save_settings(&self.paths, &self.settings);
         }
-        if self.history_save != SaveState::Idle {
-            let _ = library::save(&self.paths, &self.history);
+        if self.history_save != SaveState::Idle && let Some(db) = &self.library_db {
+            let _ = db.save(self.library_revision + 1, &self.history);
         }
     }
 }
@@ -363,7 +400,7 @@ impl App {
             store::cleanup_stale_temps(&paths);
             Msg::Loaded {
                 installed: store::load_installed(&paths),
-                settings: store::load_settings(&paths),
+                settings: Box::new(store::load_settings(&paths)),
                 history: library::load(&paths),
                 queue: crate::queue::load(&paths),
             }
@@ -433,8 +470,15 @@ impl App {
             Msg::Loaded { installed, settings, history, queue } => {
                 self.queue_loading = false;
                 self.installed = installed;
-                self.settings = settings;
-                self.history = history;
+                self.settings = *settings;
+                self.template_draft = TextEdit::new(&self.settings.layout.template);
+                match history {
+                    Ok((db, entries)) => {
+                        self.history = entries;
+                        self.library_db = Some(db);
+                    }
+                    Err(error) => self.error(format!("Library unavailable. Changes cannot be saved: {error}")),
+                }
                 self.loaded = true;
                 match queue {
                     Ok(queue) => self.restore_queue(queue),
@@ -543,6 +587,16 @@ impl App {
                     Err(error) => self.warn(error),
                 }
             }
+            Msg::Checksum(result)=>match result {
+                Ok(name)=>self.success(format!("{name} passed SHA-256 verification.")),
+                Err(e)=>self.error(e),
+            },
+            Msg::ExtensionBackup(result)=>match result{
+                Ok(())=>self.success("Extension settings backed up."), Err(e)=>self.error(e),
+            },
+            Msg::ReadBackup(result)=>match result{
+                Ok(backup)=>self.restore_extensions=Some(backup),Err(e)=>self.error(e),
+            },
             Msg::ExtensionVersionsChecked(result) => match result {
                 Ok(versions) => {
                     self.extension_versions = versions;
@@ -608,10 +662,28 @@ impl App {
                     job.staging = Some(staging);
                 }
             }
-            Msg::Catalog(id, event) => self.catalog.event(id, event),
+            Msg::Catalog(id, event) => {
+                let finished=matches!(event,JobEvent::Exit(_));
+                let provider=self.catalog.active_extension().map(str::to_owned);
+                self.catalog.event(id, event);
+                if finished && !self.catalog.busy() && let Some(provider)=provider {
+                    self.log_attempt(provider,self.catalog.error.is_none(),None);
+                }
+                if !self.catalog.busy() && let Some(action) = self.catalog.shelf.collecting.take()
+                    && self.catalog.error.is_none() {
+                    self.collect_catalog(action);
+                }
+            }
             Msg::CatalogArtwork(url, bytes) => self.catalog_artwork_loaded(url, bytes),
             Msg::RecoveryFinished(id, result) => match result {
-                Ok(files) => self.download_placed(id, Ok(files)),
+                Ok((files,summary,bytes)) => {
+                    if let Some(job)=self.jobs.iter_mut().find(|j|j.id==id) {
+                        job.log.push(summary.clone());
+                        job.control.verification=Some(summary);
+                        job.control.saved_bytes=bytes;
+                    }
+                    self.download_placed(id, Ok(files));
+                }
                 Err(failure) => {
                     if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
                         job.options_need_review = failure.code == "quality_unavailable";
@@ -621,6 +693,20 @@ impl App {
                 }
             },
             Msg::JobValidated(id, result) => self.job_validated(id, result),
+            Msg::Space(space)=>self.automation.low_space=space.filter(|v|*v<1024*1024*1024),
+            Msg::LyricsSaved(id, files, result) => self.lyrics_saved(id, files, result),
+            Msg::LocalLyrics(file, result) => {
+                if let Ok(path) = std::path::absolute(&file) {
+                    self.pending_writes.remove(&path);
+                }
+                match result {
+                    Ok(crate::lyrics::Outcome::Embedded) => self.success("Lyrics embedded in the FLAC."),
+                    Ok(crate::lyrics::Outcome::Preserved) => self.warn("The FLAC already has lyrics. Existing lyrics were kept."),
+                    Err(error) => self.error(format!("Could not embed lyrics: {error}")),
+                }
+                self.refresh_track_specs(file);
+                self.pump();
+            }
             Msg::TagsWritten(id, result) => self.tags_written(id, result),
             Msg::JobCover(id, path, bytes) => self.job_cover(id, path, bytes),
             Msg::Image(path, bytes) => {
@@ -634,6 +720,11 @@ impl App {
                     self.library_files = files;
                 }
             }
+            Msg::ScanFinished(scan) => self.finish_scan(scan),
+            Msg::Editor(event) => self.on_edit_event(*event),
+            Msg::Upgraded(path,result) => self.finish_upgrade(path,result),
+            Msg::Relocated(key, result) => self.finish_relocation(key, result),
+            Msg::AudioIndexed(index) => self.apply_audio_index(index),
             Msg::TrackSpecs(path, specs) => {
                 self.track_specs.insert(path, specs);
             }
@@ -736,6 +827,7 @@ impl App {
 
     fn check_status(&mut self, id: &str) {
         if self.link.is_none()
+            || self.settings.disabled.contains(id)
             || self.checking.contains_key(id)
             || self.removing.contains(id)
             || self.status_queue.iter().any(|queued| queued == id)
@@ -766,7 +858,7 @@ impl App {
         while self.checking.len() < MAX_CONCURRENT_CHECKS && scanned < total {
             let Some(id) = self.status_queue.pop_front() else { break };
             scanned += 1;
-            if self.checking.contains_key(&id) || self.removing.contains(&id) {
+            if self.checking.contains_key(&id) || self.removing.contains(&id) || self.settings.disabled.contains(&id) {
                 continue;
             }
             let Some(installed) = self.installed.iter().find(|i| i.manifest.id == id && !i.manifest.requires_update()).cloned() else {

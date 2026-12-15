@@ -1036,9 +1036,43 @@
     "env": {}
   },
   {
+    "id": "demeter",
+    "name": "Demeter",
+    "version": "1.0.0",
+    "package_format": 3,
+    "kind": "downloader",
+    "description": "demeter.example",
+    "services": ["Qobuz"],
+    "hosts": ["qobuz.com"],
+    "status_url": "https://status.demeter.example/health",
+    "speed_limit": true,
+    "executable": {
+      "windows-x64": "demeter.exe",
+      "linux-x64": "demeter",
+      "linux-arm64": "demeter",
+      "macos-arm64": "demeter",
+      "macos-x64": "demeter"
+    },
+    "args": ["{url}", "--output", "{output}"],
+    "options": [
+      {
+        "key": "quality",
+        "label": "FLAC Quality",
+        "default": "best",
+        "choices": [
+          { "value": "best", "label": "Best Available", "audio_quality": "best" },
+          { "value": "cd", "label": "CD 16-bit", "audio_quality": "cd" },
+          { "value": "hires", "label": "Hi-Res 24-bit", "audio_quality": "hires" }
+        ],
+        "args": ["--quality", "{value}"]
+      }
+    ]
+  },
+  {
     "id": "triton",
     "name": "Triton",
-    "version": "1.0.5",
+    "version": "1.0.6",
+    "status": ["--status"],
     "package_format": 3,
     "audio_quality": "cd",
     "description": "triton.example",

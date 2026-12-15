@@ -28,11 +28,11 @@ pub fn read_receipt(paths: &Paths, id: u64, generation: u64, original_url: &str)
 
 #[cfg(test)]
 fn finalize(layout: Layout, output: &std::path::Path, recovery: &SavedOutput, names: TrackNames) -> Result<Vec<String>, crate::protocol::Failure> {
-    finalize_checked(layout, output, recovery, names, None, &crate::protocol::Recording::default())
+    finalize_checked(layout, output, recovery, names, None, &crate::protocol::Recording::default()).map(|(files,_)|files)
 }
 
 fn finalize_checked(layout: Layout, output: &std::path::Path, recovery: &SavedOutput, names: TrackNames,
-    quality: Option<(crate::extensions::AudioQuality, bool)>, recording: &crate::protocol::Recording) -> Result<Vec<String>, crate::protocol::Failure> {
+    quality: Option<(crate::extensions::AudioQuality, bool)>, recording: &crate::protocol::Recording) -> Result<(Vec<String>,String), crate::protocol::Failure> {
     let base = recovery.directory.as_deref().unwrap_or(output);
     let invalid = |message| crate::protocol::Failure::new("invalid_output", message);
     let files = validate_saved_files(Some(base), &recovery.files, true).map_err(invalid)?;
@@ -60,10 +60,11 @@ fn finalize_checked(layout: Layout, output: &std::path::Path, recovery: &SavedOu
             if duration.abs_diff(expected) > 5000 { return Err(crate::protocol::Failure::new("recording_mismatch", "The completed audio duration differs from the resolved recording. The file is retained for review.")); }
         }
     }
-    crate::flac_checker::verify_complete(std::path::Path::new(audio)).map_err(invalid)?;
-    if let Some(directory) = &recovery.directory {
+    let report=crate::flac_checker::verify_complete(std::path::Path::new(audio)).map_err(invalid)?;
+    let placed=if let Some(directory) = &recovery.directory {
         layout.recover_place(directory, &recovery.source_output, output, &files, names).map_err(|error| crate::protocol::Failure::new("storage", error))
-    } else { Ok(files) }
+    } else { Ok(files) }?;
+    Ok((placed,report.summary()))
 }
 
 impl App {
@@ -77,16 +78,19 @@ impl App {
         job.control.failure = None;
         job.stage = Some("Verifying and saving completed audio".into());
         job.log.push("Recovering completed audio; no new download requested".into());
-        let (layout, output, generation, original) = (job.layout, job.output.clone(), job.control.generation, job.original_url.clone());
+        let (layout, output, generation, original) = (job.layout.clone(), job.output.clone(), job.control.generation, job.original_url.clone());
         let names = TrackNames { title: job.title.clone(), artist: job.artist.clone(), album: job.album.clone() };
         let quality = job.control.quality.map(|quality| (quality, job.control.allow_lower_quality));
         let recording = job.control.recording.clone();
         let paths = self.paths.clone();
         self.background(move || {
-            let result = finalize_checked(layout, &output, &recovery, names, quality, &recording).inspect(|files| {
+            let result = finalize_checked(layout, &output, &recovery, names, quality, &recording).inspect(|(files,_)| {
                 let _ = write_receipt(&paths, id, generation, &original, files);
             });
-            Msg::RecoveryFinished(id, result)
+            Msg::RecoveryFinished(id, result.map(|(files,summary)|{
+                let bytes=files.iter().filter_map(|file|std::fs::metadata(file).ok()).map(|m|m.len()).sum();
+                (files,summary,bytes)
+            }))
         });
         self.checkpoint_queue();
         true
@@ -122,7 +126,7 @@ mod tests {
         fs::write(&audio, include_bytes!("fixtures/flac-checker-test.flac")).unwrap();
         let recovery = SavedOutput { directory: Some(stage.keep()), source_output: original.clone(), files:vec![audio.to_string_lossy().into_owned()] };
         let blocked = temp.path().join("blocked"); fs::write(&blocked,b"file").unwrap();
-        assert!(finalize(layout,&blocked,&recovery,TrackNames::default()).is_err());
+        assert!(finalize(layout.clone(),&blocked,&recovery,TrackNames::default()).is_err());
         assert!(audio.exists());
         let output = temp.path().join("fixed"); fs::create_dir_all(&output).unwrap();
         let files = finalize(layout,&output,&recovery,TrackNames::default()).unwrap();

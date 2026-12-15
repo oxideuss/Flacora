@@ -58,12 +58,25 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let page = match s.page {
         Page::Downloads => downloads::page(s, k, &mut overlays),
         Page::Catalog => catalog::page(s, k),
-        Page::Library => library::page(s, k),
+        Page::Library => library::page(s, k, &mut overlays),
         Page::Extensions => extensions::page(s, k, &mut overlays),
         Page::Settings => settings::page(s, k, dark, &mut overlays),
         Page::FlacChecker => flac_checker::page(s, k, &mut overlays),
     };
-    let content = col().key("content").grow(1.0).shrink().min_w(0.0).h_full().items_center().child(page);
+    let mut content = col().key("content").grow(1.0).shrink().min_w(0.0).h_full().items_center().child(page);
+    if let Some(player)=&s.player {
+        let neighbor=|step|s.playback_neighbor(step).map(|file|Box::new(move |s:&mut App|s.play_file(&file)) as Box<dyn Fn(&mut App)>);
+        let controls=crate::astryx::media_controls(k,"transport",player.playing,neighbor(-1),App::toggle_playback,neighbor(1));
+        let bar=row().key("mini-player").w_full().center_y().gap(FLACORA.spacing.group).padding(FLACORA.spacing.row)
+            .fill(k.c.layer_01).child(widgets::cover(k,s.image(player.cover.as_deref()),FLACORA.artwork.library_cover))
+            .child(col().grow(1.).min_w(0.).child(text(player.title.clone()).font(k.ty.body_medium).color(k.c.text_strong).truncate())
+                .child(text(player.artist.clone()).font(k.ty.small).color(k.c.text_muted).truncate()))
+            .child(controls)
+            .child(crate::astryx::seek_bar(k,"player-seek","Seek",player.position,player.duration,FLACORA.library.seek_width,App::seek_audio))
+            .child(crate::astryx::volume(k,"player-volume",s.volume,FLACORA.library.volume_width,App::change_volume))
+            .child(widgets::icon_button(k,"close-player",&icons::X,"Stop Playback",|s:&mut App|s.player=None));
+        content=content.child(Divider::horizontal().build(k)).child(bar);
+    }
     // Extension packages can be dropped anywhere on the window.
     let base = row()
         .key("window")
@@ -209,7 +222,7 @@ fn sidebar(s: &App, k: &Kit) -> El {
             .cursor(Cursor::Pointer)
             .hover(k.c.hover)
             .focus_ring(theme::FOCUS_RING_WIDTH, theme::FOCUS_RING_OFFSET, k.c.border_focus)
-            .on_press_tx(move |s, tx| open_footer_url(s, tx, url.as_str()))
+            .on_press(move |s: &mut App, tx: &mut rune::Tx| open_footer_url(s, tx, url.as_str()))
             .child(widgets::status_badge(k, &icons::CIRCLE_CHECK, "Update Available", Some(k.c.success)).a11y_hidden()));
     }
     let footer = footer.child(coffee).child(project_shortcuts(s, k));
@@ -242,7 +255,7 @@ fn project_shortcuts(s: &App, k: &Kit) -> El {
 
 fn footer_link(k: &Kit, key: String, label: String, url: &'static str) -> El {
     crate::astryx::inline_link(k, key, label)
-        .on_press_tx(move |s, tx| open_footer_url(s, tx, url))
+        .on_press(move |s: &mut App, tx: &mut rune::Tx| open_footer_url(s, tx, url))
 }
 
 fn open_footer_url(s: &mut App, tx: &mut rune::Tx, url: &str) {

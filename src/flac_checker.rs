@@ -15,9 +15,19 @@ use symphonia_core::{formats::FormatReader, io::MediaSourceStream, units::Timest
 
 pub const EXTENSIONS: &[&str] = &["flac"];
 
-pub fn verify_complete(path: &Path) -> Result<(), String> {
+pub fn verify_complete(path: &Path) -> Result<Report, String> {
     let fft = FftPlanner::new().plan_fft_forward(WINDOW);
-    check(path, fft, false, &AtomicBool::new(false)).map(|_| ())
+    check(path, fft, false, &AtomicBool::new(false))
+}
+
+impl Report {
+    pub fn summary(&self)->String{
+        let mut notes=vec![if self.md5_verified {"Audio checksum verified".to_owned()}else{"Decoded successfully · no stored MD5".to_owned()}];
+        if let Some(bits)=self.padded_from {notes.push(format!("Samples use {bits} bits or fewer"));}
+        if let Some(hz)=self.cutoff_hz {notes.push(format!("Sharp cutoff near {:.1} kHz",f64::from(hz)/1000.));}
+        if self.padded_from.is_some() || self.cutoff_hz.is_some(){notes.push("Source clues are inconclusive".into());}
+        notes.join(" · ")
+    }
 }
 mod spectrogram;
 use spectrogram::Capture;
@@ -184,6 +194,16 @@ impl Detail {
 }
 
 fn check(path: &Path, fft: Arc<dyn Fft<f32>>, draw: bool, cancelled: &AtomicBool) -> Result<Report, String> {
+    analyze(path, fft, draw, cancelled, None)
+}
+
+pub fn loudness(path: &Path) -> Result<ebur128::EbuR128,String> {
+    let mut meter = None;
+    analyze(path,FftPlanner::new().plan_fft_forward(WINDOW),false,&AtomicBool::new(false),Some(&mut meter))?;
+    meter.ok_or_else(||"No audio to measure".to_owned())
+}
+
+fn analyze(path: &Path, fft: Arc<dyn Fft<f32>>, draw: bool, cancelled: &AtomicBool, mut loudness: Option<&mut Option<ebur128::EbuR128>>) -> Result<Report, String> {
     if std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()) {
         return Err("Choose an audio file.".into());
     }
@@ -209,6 +229,11 @@ fn check(path: &Path, fft: Arc<dyn Fft<f32>>, draw: bool, cancelled: &AtomicBool
     let mut pcm = Vec::new();
     let sample_width = bits.div_ceil(8) as usize;
     let scale = 1.0 / (1u64 << (bits - 1)) as f32;
+    let mut samples = Vec::new();
+    if let Some(meter) = loudness.as_mut() {
+        use ebur128::{EbuR128, Mode};
+        **meter = Some(EbuR128::new(channels as u32, sample_rate, Mode::I | Mode::SAMPLE_PEAK).map_err(|e|e.to_string())?);
+    }
     let mut frames = 0u64;
     let mut sample_bits = 0i32;
     while !cancelled.load(Ordering::Relaxed) {
@@ -236,6 +261,11 @@ fn check(path: &Path, fft: Arc<dyn Fft<f32>>, draw: bool, cancelled: &AtomicBool
             sample_bits |= audio.iter().flatten().fold(0, |all_bits, sample| all_bits | sample);
         }
         spectrum.add(&audio, size, scale);
+        if let Some(Some(meter)) = loudness.as_deref_mut() {
+            samples.clear();
+            for i in 0..size {for channel in &audio {samples.push(channel[i] as f32 * scale);}}
+            meter.add_frames_f32(&samples).map_err(|e|e.to_string())?;
+        }
         if let Some(capture) = &mut capture {
             capture.add(&audio, size, scale);
         }

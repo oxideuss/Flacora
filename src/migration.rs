@@ -104,6 +104,13 @@ impl App {
         let manifest=&installed.manifest;
         if manifest.legacy_fingerprints.is_empty() && manifest.legacy_name_fingerprints.is_empty() {return;}
         let before=self.settings.clone();
+        if self.settings.disabled.iter().any(|id|manifest.replaces(id)) {
+            self.settings.disabled.retain(|id|!manifest.replaces(id));
+            self.settings.disabled.insert(manifest.id.clone());
+        }
+        if self.settings.lyrics.provider.as_deref().is_some_and(|id|manifest.replaces(id)) {
+            self.settings.lyrics.provider=Some(manifest.id.clone());
+        }
         for id in self.settings.preferred.values_mut() {if manifest.replaces(id) {*id=manifest.id.clone();}}
         let previous=std::mem::take(&mut self.settings.options);
         for (key,value) in &previous {

@@ -13,7 +13,7 @@ const ARTWORK_WORKERS: usize = 6;
 const ARTWORK_CACHE: usize = 192;
 const ARTWORK_BYTES: u64 = 2 << 20;
 const MAX_TRAIL: usize = 20;
-const MAX_CATALOG_ITEMS: usize = 1000;
+const MAX_CATALOG_ITEMS: usize = 10000;
 const MAX_FEED_SECTIONS: usize = 32;
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(45);
 static ARTWORK_CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
@@ -22,6 +22,7 @@ static ARTWORK_CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
 });
 
 use crate::track_links;
+pub mod shelf;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -95,7 +96,7 @@ impl ResultPage {
         let mut seen: BTreeSet<_> = self.items.iter().map(|item| item.url.clone()).collect();
         let room = MAX_CATALOG_ITEMS.saturating_sub(self.items.len());
         self.items.extend(page.items.drain(..).filter(|item| seen.insert(item.url.clone())).take(room));
-        self.next = if self.items.len() >= MAX_CATALOG_ITEMS { None } else { page.next };
+        self.next = page.next;
         self.note = page.note;
         for section in page.sections {
             if let Some(current) = self.sections.iter_mut().find(|current| current.title == section.title) {
@@ -199,6 +200,7 @@ struct Pending {
 
 #[derive(Default)]
 pub struct Catalog {
+    pub shelf: shelf::Shelf,
     pub input: TextEdit,
     pub provider: Option<String>,
     pub result: Option<ResultPage>,
@@ -259,6 +261,11 @@ pub fn is_catalog_url(value: &str) -> bool {
 }
 
 impl Catalog {
+    pub(crate) fn fixture_collection(&mut self, url: &str) {
+        self.input = TextEdit::new(url);
+        self.request = Some(Request { provider:self.provider.clone().unwrap_or_default(), query:Query::Open(url.into()) });
+    }
+
     pub fn select_provider(&mut self, id: String) {
         self.cancel();
         self.clear_artwork_queue();
@@ -321,6 +328,7 @@ impl Catalog {
     }
 
     pub fn cancel(&mut self) {
+        self.shelf.collecting = None;
         if let Some(pending) = self.pending.take() {
             pending.process.0.cancel();
         }
@@ -403,6 +411,10 @@ impl Catalog {
                 let pending = self.pending.take().unwrap();
                 if let (Ok(0), Some(next)) = (&exit, pending.result) {
                     if pending.append && let Some(page) = &mut self.result {
+                        if page.items.len() + next.items.len() > MAX_CATALOG_ITEMS {
+                            self.error=Some("Collection is too large to load in full. Saved tracks have not changed.".into());
+                            return;
+                        }
                         page.append(next);
                     } else {
                         self.result = Some(next);
@@ -420,7 +432,7 @@ impl Catalog {
 
 impl App {
     pub fn catalog_providers(&self) -> impl Iterator<Item = &Installed> {
-        self.installed.iter().filter(|i| i.manifest.catalog && !i.manifest.requires_update() && !self.removing.contains(&i.manifest.id))
+        self.enabled_extensions().filter(|i| i.manifest.catalog && !i.manifest.requires_update() && !self.removing.contains(&i.manifest.id))
     }
 
     pub fn chosen_catalog_provider(&self) -> Option<&Installed> {
@@ -510,6 +522,7 @@ impl App {
             self.open_catalog(input, false);
         } else if let Some(provider) = self.chosen_catalog_provider().map(|p| p.manifest.id.clone()) {
             self.catalog.save_home();
+            self.remember_query(&input);
             self.start_catalog(Request { provider, query: Query::Search(input) }, None);
         } else {
             self.catalog.error = Some("Choose a catalog extension first.".into());
@@ -581,6 +594,8 @@ impl App {
         let cursor = cursor.filter(|c| !c.is_empty() && !c.chars().any(char::is_control));
         let append = cursor.is_some();
         if !append {
+            self.catalog.shelf.updates=None;
+            self.catalog.shelf.cursors.clear();
             self.catalog.clear_artwork_queue();
             self.catalog.clear_failed_artwork();
             self.catalog.result = None;

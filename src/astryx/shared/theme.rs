@@ -53,7 +53,7 @@ pub struct Kit {
     pub danger_icon: Box<RuneKit>,
     /// Checkboxes: 4-point corners, filled with the accent while checked.
     pub checks: Box<RuneKit>,
-    toasts: [Box<RuneKit>; 3],
+    toasts: [Box<RuneKit>; 4],
 }
 
 impl Deref for Kit {
@@ -124,11 +124,11 @@ fn build(preset: ThemePreset, dark: bool) -> Kit {
 
     let mut checks = Box::new(base.clone());
     checks.radius.sm = 4.0;
-    checks.metrics.checkbox = Some(CheckboxColors { fill: base.c.bg_accent, border: base.c.bg_accent, mark: base.c.submit_fg });
+    checks.metrics.checkbox = Some(CheckboxColors { fill: base.c.bg_accent, border: base.c.bg_accent, mark: base.c.submit_fg, ..CheckboxColors::kit(&checks) });
     checks.c.std_border = base.c.border_strong;
     checks.c.border_base = base.c.border_strong;
 
-    let toasts = [base.c.success, base.c.warning, base.c.danger].map(|colors| {
+    let toasts = [base.c.success, base.c.warning, base.c.danger, base.c.info].map(|colors| {
         let mut k = base.clone();
         k.c.layer_01 = colors.bg;
         k.c.text_base = colors.fg;

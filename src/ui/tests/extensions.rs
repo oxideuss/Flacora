@@ -42,6 +42,30 @@ fn old_extensions_are_blocked_until_replaced() {
 }
 
 #[test]
+fn extension_details_disable_routing_and_restore_portable_choices(){
+    let mut rt=runtime_at(fixtures::extension_details,(1200.,860.));
+    assert!(rt.find("changelog-apollo").is_some());
+    assert!(rt.find("stats-apollo").is_some());
+    assert!(rt.find("verify-apollo").is_some());
+    assert!(rt.find("disabled-hermes").is_some());
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("options.json");
+    rt.state.settings.preferred.insert("tidal".into(),"nereus".into());
+    tap(&mut rt,"backup-options");
+    rt.resolve_file_dialog(Some(path.clone())).unwrap();rt.frame(0.);
+    let data=std::fs::read_to_string(&path).unwrap();
+    assert!(data.contains("nereus") && !data.contains("output") && !data.contains("stats"));
+    tap(&mut rt,"enable-apollo");
+    assert!(rt.state.settings.disabled.contains("apollo"));
+    assert!(!rt.state.candidates_for("tidal.com").iter().any(|i|i.manifest.id=="apollo"));
+    tap(&mut rt,"restore-options");
+    rt.resolve_file_dialog(Some(path)).unwrap();rt.frame(0.);
+    tap(&mut rt,"confirm-restore");
+    assert!(!rt.state.settings.disabled.contains("apollo"));
+    assert!(rt.state.candidates_for("tidal.com").iter().any(|i|i.manifest.id=="apollo"));
+}
+
+#[test]
 fn version_updates_are_informational_and_disappear_after_manual_replacement() {
     use crate::{app::Msg, extension_updates::{self, CheckState}};
     let mut rt = runtime(fixtures::extensions_page);
@@ -612,9 +636,23 @@ fn extensions_opens_rentry_in_both_states() {
 }
 
 #[test]
-fn extension_card_remove_can_be_cancelled_inline_and_exposes_data_folder_button() {
+fn extension_cards_omit_the_data_folder_button_in_every_category() {
+    let mut rt = runtime(fixtures::extension_badges);
+    for (category, id) in [
+        ("downloaders", "apollo"),
+        ("resolvers", "odesli"),
+        ("metadata", "musicbrainz"),
+        ("lyrics", "lrc-red"),
+    ] {
+        select_category(&mut rt, category);
+        assert!(rt.find(&format!("remove-{id}")).is_some());
+        assert!(rt.find(&format!("data-{id}")).is_none());
+    }
+}
+
+#[test]
+fn extension_card_remove_can_be_cancelled_inline() {
     let mut rt = runtime(fixtures::extensions_page);
-    assert!(rt.find("data-hermes").is_some());
     tap(&mut rt, "remove-hermes");
     assert_eq!(rt.state.confirm_action, Some(crate::app::ConfirmAction::RemoveExtension("hermes".into())));
     assert!(rt.find("cancel-remove-hermes").is_some());
@@ -662,7 +700,7 @@ fn renamed_installations_use_canonical_controls_and_keep_queued_options() {
     assert_eq!(rt.state.settings.preferred["tidal"],"hera");assert_eq!(rt.state.jobs[0].extension.manifest.id,"hera");
     tap(&mut rt,"configure-hera");for _ in 0..30 {rt.frame(1.0/60.0);}
     tap(&mut rt,"setting-hera-quality/segment0");assert_eq!(rt.state.settings.options["hera/quality"],"cd");
-    assert_eq!(rt.state.jobs[0].option_values["quality"],"hires");assert!(rt.find("data-hera").is_some());
+    assert_eq!(rt.state.jobs[0].option_values["quality"],"hires");
     tap(&mut rt,"nav-downloads");tap(&mut rt,"retry-1");
     assert_eq!(rt.state.jobs[0].status,crate::jobs::Status::Queued);assert_eq!(rt.state.jobs[0].extension.manifest.id,"hera");
     assert_eq!(rt.state.jobs[0].option_values["quality"],"hires");

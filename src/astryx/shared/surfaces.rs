@@ -212,7 +212,7 @@ impl<'a> Dropdown<'a> {
                     .pr(6.0)
                     .gap(8.0)
                     .cursor(Cursor::Pointer)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         // A choice lands at once everywhere it shows.
                         tx.instant();
                         choose(s, index);

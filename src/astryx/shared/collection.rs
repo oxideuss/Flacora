@@ -178,7 +178,7 @@ pub fn virtual_list<S: 'static>(
                         let press = press_item(id, counter.clone(), build_ids.clone(), selection_mut.clone());
                         col().w_full().h(row_height + gap).pb(gap).child(
                             frame(k, row().w_full().h(row_height).px(LAYOUT.spacing.inline).center_y(), selected)
-                                .on_press_tx(press)
+                                .on_press(press)
                                 .child(row_content(s, i, selected)),
                         )
                     },
@@ -237,7 +237,7 @@ pub fn virtual_grid<S: 'static>(
                             line = line.child(
                                 frame(k, col().key(id).w(0.0).grow(1.0).min_w(0.0).h_full(), selected)
                                     .padding(LAYOUT.spacing.small)
-                                    .on_press_tx(press)
+                                    .on_press(press)
                                     .child(cell(s, i, selected)),
                             );
                         }

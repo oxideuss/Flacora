@@ -33,7 +33,7 @@ pub fn page(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
             "Check Extension Updates", App::check_extension_updates)
             .disabled(s.extension_update_check == CheckState::Checking));
         let checking = s.any_checking();
-        let can_check = s.installed.iter().any(|item| !item.manifest.requires_update());
+        let can_check = s.enabled_extensions().any(|item| !item.manifest.requires_update());
         let label = if checking { "Checking Status…" } else { "Check Status" };
         actions.push(widgets::button(k, "check-extension-status", label, Some(&icons::REFRESH_CW), ButtonVariant::Outline,
             App::check_all).disabled(!can_check || checking || s.importing > 0));
@@ -55,9 +55,20 @@ pub fn page(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
         overlays.push(remove_all_dialog(s, k));
     }
     let head = widgets::page_header_with_subtitle(k, "Extensions", update_summary(s, k), actions);
+    if s.restore_extensions.is_some() {
+        let cancel=widgets::button(k,"cancel-restore","Cancel",None,ButtonVariant::Neutral,|s:&mut App|s.restore_extensions=None);
+        let restore=widgets::button(k,"confirm-restore","Restore",None,ButtonVariant::Submit,App::apply_backup);
+        overlays.push(widgets::confirmation_dialog(k,"restore-extensions","Restore extension settings?",
+            "Replace extension options, defaults, lyrics settings and the disabled list. Installed packages and files stay in place.".into(),
+            "restore-options",cancel,restore));
+    }
+    let backup=Button::new("Back Up").variant(ButtonVariant::GhostMuted).icon(&icons::FILE_UP)
+        .help("Back Up Extension Settings").on_press_tx(App::export_extensions).compact().build(k).key("backup-options");
+    let restore=Button::new("Restore").variant(ButtonVariant::GhostMuted).icon(&icons::ROTATE_CCW)
+        .help("Restore Extension Settings").on_press_tx(App::import_extensions).compact().build(k).key("restore-options");
     let mut page = widgets::page("extensions-page").child(head);
     if s.loaded && s.installed.is_empty() {
-        return page.child(col().w_full().grow(1.0).min_h(0.0).center().child(drop_zone(s, k)));
+        return page.child(col().w_full().grow(1.0).min_h(0.0).center().gap(FLACORA.spacing.row).child(drop_zone(s, k)).child(restore));
     }
 
     let mut list = col().key("extension-cards").growth(GrowthSpec::default());
@@ -113,8 +124,9 @@ pub fn page(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
             list = list.children(rows.into_iter().map(|row| row.fold_glide(LIST_SPRING).fold_feather(FLACORA.motion.extensions_feather)));
         }
     }
-    if let Some(chips) = filter_bar {
-        page = page.child(chips);
+    if s.loaded {
+        page = page.child(row().key("extension-tools").w_full().center_y().flex_wrap().gap(FLACORA.spacing.small)
+            .child(filter_bar.unwrap_or_else(el).grow(1.).min_w(0.)).child(backup).child(restore));
     }
     page.child(widgets::page_scroll(k, col().key("extension-list").child(list)))
 }
@@ -189,7 +201,7 @@ fn drop_zone(s: &App, k: &Kit) -> El {
     crate::astryx::file_drop_target(k, label, "Drop them anywhere in this window, or click here to browse.", active, installing)
         .key("drop-zone")
         .label("Browse for Extension Packages")
-        .on_press_tx(App::browse_packages)
+        .on_press(App::browse_packages)
 }
 
 fn extension_card(s: &App, k: &Kit, installed: &Installed) -> El {
@@ -249,7 +261,31 @@ fn extension_card(s: &App, k: &Kit, installed: &Installed) -> El {
         .child(info)
         .child(card_actions(s, k, installed));
     let mut body = col().w_full().child(header);
-    if let Some((reason, color)) = status_issue(s, k, id) {
+    if s.extension_details.as_deref()==Some(id){
+        let enabled = !s.settings.disabled.contains(id);
+        let toggle_id=id.clone();
+        let switch=crate::astryx::switch(k,&format!("enable-{id}"),"Enabled",enabled,move |s:&mut App|s.toggle_extension(&toggle_id));
+        let stats=s.settings.stats.get(id).cloned().unwrap_or_default().summary();
+        let mut controls=row().w_full().center_y().gap(FLACORA.spacing.inline).flex_wrap()
+            .child(text("Enabled").font(k.ty.small_medium).color(k.c.text_base)).child(switch)
+            .child(text(stats).key(format!("stats-{id}")).font(k.ty.small).color(k.c.text_muted).grow(1.).wrap());
+        if manifest.sha256.is_some(){
+            let target=id.clone();
+            controls=controls.child(widgets::button(k,&format!("verify-{id}"),"Verify SHA-256",Some(&icons::CIRCLE_CHECK),
+                ButtonVariant::Outline,move |s:&mut App|s.verify_install(&target)));
+        }
+        let mut details=col().key(format!("extension-details-{id}")).w_full().pt(FLACORA.spacing.row).gap(FLACORA.spacing.inline)
+            .child(Divider::horizontal().build(k)).child(controls);
+        let version=extension_updates::newer(&s.extension_versions,id,&manifest.version);
+        let notes=version.and_then(|v|s.extension_versions.notes.get(id).map(|notes|(v.to_string(),notes)))
+            .or_else(||(!manifest.changelog.trim().is_empty()).then(||(manifest.version.clone(),&manifest.changelog)));
+        if let Some((v,notes))=notes{
+            details=details.child(text(format!("What’s new in v{v}")).font(k.ty.small_medium).color(k.c.text_strong))
+                .child(text(notes.clone()).key(format!("changelog-{id}")).font(k.ty.small).color(k.c.text_muted).w_full().wrap());
+        }
+        body=body.child(details);
+    }
+    if !s.settings.disabled.contains(id) && let Some((reason, color)) = status_issue(s, k, id) {
         let open = s.extension_status_details.as_deref() == Some(id);
         let issue = text(reason).key(format!("status-detail-{id}"))
             .w_full().font(k.ty.text_xsmall).color(color).wrap();
@@ -358,15 +394,13 @@ fn card_actions(s: &App, k: &Kit, installed: &Installed) -> El {
         }
         actions = actions.child(gear);
     }
-    let data_id = id.clone();
-    actions = actions.child(widgets::icon_button(
-        k,
-        &format!("data-{id}"),
-        &icons::FOLDER,
-        "Open Data Folder",
-        move |s: &mut App| s.open_extension_data(&data_id),
-    ));
-    let status = if installed.manifest.requires_update() {
+    let target=id.clone();
+    actions=actions.child(widgets::icon_button(k,&format!("details-{id}"),&icons::CIRCLE_INFO,"Extension Details",
+        move |s:&mut App|s.extension_details=(s.extension_details.as_deref()!=Some(target.as_str())).then(||target.clone()))
+        .expanded(s.extension_details.as_deref()==Some(id)));
+    let status = if s.settings.disabled.contains(id) {
+        badge(k,"Disabled").key(format!("disabled-{id}"))
+    } else if installed.manifest.requires_update() {
         status_badge(k, &icons::TRIANGLE_ALERT, "Update Required", Some(k.c.warning))
             .key(format!("required-update-{id}")).help(crate::extensions::PACKAGE_UPDATE_REQUIRED)
     } else {

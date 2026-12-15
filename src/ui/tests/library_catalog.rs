@@ -576,6 +576,30 @@ fn a_resolved_link_offers_the_services_it_was_found_on() {
 }
 
 #[test]
+fn the_queue_reports_embedding_separately_from_saving_the_lyrics_file() {
+    let mut rt = runtime(fixtures::embedded_lyrics_queue);
+    assert!(rt.find("lyrics-result-1").is_some());
+    tap(&mut rt, "remove-1");
+    assert!(rt.state.jobs.is_empty());
+    assert!(runtime(fixtures::lookup_queue).find("lyrics-result-1").is_none());
+}
+
+#[test]
+fn track_details_offer_manual_embedding_without_a_provider() {
+    let mut rt = runtime(fixtures::library_local_lyrics);
+    assert!(rt.find("lookup-0").is_none());
+    tap(&mut rt, "embed-0-lrc");
+    assert_eq!(rt.state.pending_writes.len(), 1);
+    assert!(rt.state.jobs.is_empty());
+    let file = rt.state.history[0].files[0].clone();
+    rt.state.track_specs.get_mut(&file).unwrap().as_mut().unwrap().embedded_lyrics = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.find("embed-0-lrc").is_none());
+    assert!(rt.find("embedded-lyrics-0").is_some());
+}
+
+#[test]
 fn library_inspector_missing_actions_and_catalog_in_library_badge_work() {
     let mut rt = runtime(|s| {
         fixtures::library(s);
@@ -609,6 +633,211 @@ fn library_inspector_missing_actions_and_catalog_in_library_badge_work() {
     assert_eq!(cat.state.page, Page::Catalog, "quick queue keeps user in Catalog");
     assert_eq!(cat.state.jobs.len(), 1);
     assert_eq!(cat.state.jobs[0].url, "https://www.deezer.com/track/3412534581");
+}
+
+#[test]
+fn catalog_saved_lists_history_and_missing_use_source_links_and_keep_order(){
+    let mut rt=runtime_at(fixtures::catalog_collection,(1200.,820.));
+    tap(&mut rt,"later-3");
+    tap(&mut rt,"catalog-saved");
+    assert_eq!(rt.state.settings.saved.later.len(),2);
+    tap(&mut rt,"saved-remove-0");
+    assert_eq!(rt.state.settings.saved.later[0].title,"Soda Pop · HUNTR/X");
+    tap(&mut rt,"later-all");
+    assert_eq!(rt.state.url.text,"https://www.deezer.com/track/102");
+    let mut rt=runtime_at(fixtures::catalog_collection,(1200.,820.));
+    tap(&mut rt,"catalog-save-list");
+    assert_eq!(rt.state.settings.saved.collections[0].tracks.len(),4);
+    rt.state.settings.saved.collections[0].tracks.pop();
+    rt.state.collect_catalog(crate::catalog::shelf::Action::Sync);
+    assert_eq!(rt.state.catalog.selected.len(),1);
+    assert_eq!(rt.state.catalog.shelf.updates.as_deref(),Some("1 new track since the last sync"));
+    rt.invalidate();for _ in 0..36{rt.frame(1./60.);}
+    tap(&mut rt,"catalog-missing");
+    assert_eq!(rt.state.page,Page::Downloads);
+    assert_eq!(rt.state.url.text,"https://www.deezer.com/track/100 https://www.deezer.com/track/102");
+    let mut rt=runtime(fixtures::catalog_saved);
+    tap(&mut rt,"saved-tabs/segment2");
+    tap(&mut rt,"recent-0");
+    assert_eq!(rt.state.catalog.input.text,"Golden");
+    assert_eq!(rt.state.settings.saved.searches.len(),1);
+}
+
+#[test]
+fn edit_multiple_flacs_and_extract_the_selected_artwork(){
+    use std::fs;
+    let dir=tempfile::tempdir().unwrap();
+    let mut rt=runtime_at(|s|{fixtures::library(s);s.history.truncate(2);},(1200.,860.));
+    rt.state.paths.root=dir.path().into();
+    for (i,track) in rt.state.history.iter_mut().enumerate(){
+        let path=dir.path().join(format!("track{i}.flac"));
+        fs::write(&path,include_bytes!("../../fixtures/flac-checker-test.flac")).unwrap();
+        track.files=vec![path.to_string_lossy().into_owned()];
+    }
+    rt.invalidate();rt.frame(0.);
+    tap(&mut rt,"library-select-toggle");
+    tap(&mut rt,"library-select-visible");
+    tap(&mut rt,"edit-selected");
+    assert_eq!(rt.state.editor.files.len(),2);
+    tap(&mut rt,"edit-field-2");
+    rt.state.editor.draft[2]=rune::TextEdit::new("Updated Album");
+    tap(&mut rt,"editor-tabs/segment1");
+    let art=dir.path().join("new.png");
+    fs::write(&art,crate::LOGO).unwrap();
+    tap(&mut rt,"choose-art");
+    rt.resolve_file_dialog(Some(art)).unwrap();rt.frame(0.);
+    tap(&mut rt,"extract-art");
+    let copy=dir.path().join("copy.png");
+    rt.resolve_file_dialog(Some(copy.clone())).unwrap();rt.frame(0.);
+    assert_eq!(fs::read(copy).unwrap(),crate::LOGO);
+    tap(&mut rt,"save-editor");
+    for track in &rt.state.history {
+        let path=track.flac_file().unwrap();
+        let tag=metaflac::Tag::read_from_path(path).unwrap();
+        assert_eq!(tag.get_vorbis("ALBUM").unwrap().next(),Some("Updated Album"));
+        assert_eq!(tag.pictures().next().unwrap().data,crate::LOGO);
+        crate::flac_checker::verify_complete(std::path::Path::new(path)).unwrap();
+    }
+    let mut rt=runtime(fixtures::gain_editor);
+    tap(&mut rt,"album-gain");
+    assert!(!rt.state.editor.album_gain);
+    tap(&mut rt,"close-editor");
+    assert!(rt.state.editor.files.is_empty());
+}
+
+#[test]
+fn playback_controls_seek_change_volume_and_survive_navigation(){
+    let mut rt=runtime(fixtures::mini_player);
+    tap(&mut rt,"transport-toggle");
+    assert!(!rt.state.player.as_ref().unwrap().playing);
+    tap(&mut rt,"player-seek");
+    assert!(rt.state.player.as_ref().unwrap().position>70.);
+    tap(&mut rt,"player-volume");
+    assert!(rt.state.volume<0.65);
+    tap(&mut rt,"transport-next");
+    assert_eq!(rt.state.player.as_ref().unwrap().file,rt.state.history[3].files[0]);
+    tap(&mut rt,"nav-settings");
+    tap(&mut rt,"close-player");
+    assert!(rt.state.player.is_none());
+}
+
+#[test]
+fn export_catalog_preserves_track_order_across_aliases_and_filters_missing_files(){
+    let dir=tempfile::tempdir().unwrap();
+    let mut rt=runtime(fixtures::catalog_collection);
+    let urls:Vec<_>=rt.state.catalog.result.as_ref().unwrap().items.iter().map(|i|i.url.clone()).collect();
+    for (i,e) in rt.state.history.iter_mut().enumerate(){
+        let file=dir.path().join(format!("{i}.flac"));
+        if i!=2 {std::fs::write(&file,b"fLaC").unwrap();}
+        e.files=vec![file.to_string_lossy().into_owned()];
+        e.url=format!("{}?utm_source=link",urls[3-i]);
+        e.source_url.clear();
+    }
+    rt.invalidate();
+    for _ in 0..36 {rt.frame(1./60.);}
+    tap(&mut rt,"catalog-export");
+    let file=dir.path().join("tracks.m3u8");
+    rt.resolve_file_dialog(Some(file.clone())).unwrap();rt.frame(0.);
+    let list=std::fs::read_to_string(file).unwrap();
+    assert_eq!(list.lines().filter(|l|!l.starts_with('#')).collect::<Vec<_>>(),["3.flac","1.flac","0.flac"]);
+}
+
+#[test]
+fn upgrade_requests_are_strict_and_leave_the_original_alone(){
+    let mut rt=runtime(fixtures::library_hires);
+    let old=rt.state.history[0].clone();
+    rt.state.settings.options.insert("nereus/fallback".into(),"cd".into());
+    tap(&mut rt,"try-hires-0-nereus");
+    assert_eq!(rt.state.history[0],old);
+    let job=&rt.state.jobs[0];
+    assert_eq!(job.control.quality,Some(crate::extensions::AudioQuality::Hires));
+    assert!(!job.control.allow_lower_quality);
+    assert_eq!(job.option_values["quality"],"hires");
+    assert_eq!(job.option_values["fallback"],"off");
+}
+
+#[test]
+fn upgrading_requires_an_explicit_decision() {
+    let mut rt=runtime_at(fixtures::library_upgrade,(1180.,900.));
+    tap(&mut rt,"cancel-upgrade");
+    assert!(rt.state.browse.upgrade.is_none());
+    assert_eq!(rt.state.history[0].audio.bits,16);
+    for _ in 0..36{rt.frame(1./60.);}
+    tap(&mut rt,"upgrade-0-3");
+    assert!(rt.find("confirm-upgrade").is_some());
+    assert_eq!(rt.state.browse.upgrade.as_ref().unwrap().source,rt.state.history[3].files[0]);
+}
+
+#[test]
+fn library_groups_favorites_grid_duplicates_and_resolution_filters() {
+    let mut rt=runtime_at(fixtures::library_albums,(1180.,900.));
+    assert!(rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|v|v.contains("3/14 tracks"))));
+    tap(&mut rt,"library-duplicates");
+    assert_eq!(rt.state.filtered_history().len(),2);
+    tap(&mut rt,"bits-24");
+    assert_eq!(rt.state.filtered_history().len(),1);
+    tap(&mut rt,"library-reset-view");
+    tap(&mut rt,"rate-44100");
+    assert_eq!(rt.state.filtered_history().len(),3);
+    tap(&mut rt,"library-reset-view");
+    tap(&mut rt,"library-group/segment2");
+    tap(&mut rt,"library-display/segment1");
+    assert!(rt.state.browse.grid);
+    tap(&mut rt,"grid-track-0");
+    for _ in 0..40 {rt.frame(1./60.);}
+    tap(&mut rt,"favorite-0");
+    tap(&mut rt,"library-favorites");
+    assert_eq!(rt.state.filtered_history().len(),1);
+}
+
+#[test]
+fn scan_relink_and_export_a_local_playlist() {
+    use std::{fs, io::Write};
+    let root = tempfile::tempdir().unwrap();
+    let album = root.path().join("Album");
+    fs::create_dir(&album).unwrap();
+    for (number, name) in [("2", "Second"), ("1", "Étoile")] {
+        let mut tag = metaflac::Tag::new();
+        tag.push_block(metaflac::Block::StreamInfo(metaflac::block::StreamInfo {
+            sample_rate: 44100, bits_per_sample: 16, num_channels: 2, md5: vec![0;16],
+            ..Default::default()
+        }));
+        tag.set_vorbis("TITLE",vec![name]);
+        tag.set_vorbis("TRACKNUMBER",vec![number]);
+        let mut file = fs::File::create(album.join(format!("{name}.flac"))).unwrap();
+        tag.write_to(&mut file).unwrap();
+        file.write_all(b"frames").unwrap();
+    }
+    fs::write(album.join("invalid.flac"), b"invalid").unwrap();
+    let mut rt = runtime(|s| {fixtures::library(s); s.history.clear();});
+    rt.state.paths.root = root.path().into();
+    for _ in 0..2 {
+        tap(&mut rt, "scan-folder");
+        assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Folder);
+        rt.resolve_file_dialog(Some(root.path().into())).unwrap();
+        for _ in 0..48 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.state.history.len(),2);
+        assert_eq!(rt.state.history[0].title,"Étoile");
+        assert_eq!(rt.state.history[0].audio.bits,16);
+    }
+    let from = album.join("Étoile.flac");
+    let to = album.join("#Moved.flac");
+    fs::rename(&from,&to).unwrap();
+    rt.state.library_files = crate::library::inspect_files(&[from.to_string_lossy().into_owned()]);
+    rt.invalidate();
+    for _ in 0..36 {rt.frame(1.0/60.0);}
+    tap(&mut rt, "locate-entry-0");
+    rt.resolve_file_dialog(Some(to.clone())).unwrap();
+    for _ in 0..48 { rt.frame(1.0 / 60.0); }
+    assert_eq!(rt.state.history[0].flac_file(),to.to_str());
+    let playlist = album.join("test.m3u8");
+    tap(&mut rt,"library-export");
+    rt.resolve_file_dialog(Some(playlist.clone())).unwrap();
+    rt.frame(1.0/60.0);
+    let text = fs::read_to_string(playlist).unwrap();
+    assert!(text.starts_with("#EXTM3U\n"));
+    assert!(text.contains("Étoile\n./#Moved.flac\n"));
+    assert!(text.ends_with("Second.flac\n"));
 }
 
 #[test]

@@ -78,7 +78,7 @@ pub fn section(k: &Kit, title: impl Into<String>, count: Option<usize>) -> El {
 
 /// A [`surface`](super::surface) of the full width, 12 points inside its edge, around `body`.
 pub fn card(k: &Kit, key: impl Into<String>, body: El) -> El {
-    super::surface(k).key(key).role("group").w_full().min_w(0.0).padding(CARD_PADDING).child(body)
+    super::surface(k).key(key.into()).role("group").w_full().min_w(0.0).padding(CARD_PADDING).child(body)
 }
 
 pub fn badge(k: &Kit, label: impl Into<String>) -> El {
@@ -483,7 +483,7 @@ impl AccordionItem {
         self
     }
     pub fn on_toggle_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.toggle = Some(Box::new(move |trigger: El| trigger.on_press_tx(f)));
+        self.toggle = Some(Box::new(move |trigger: El| trigger.on_press(f)));
         self
     }
 }

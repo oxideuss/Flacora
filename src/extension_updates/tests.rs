@@ -7,6 +7,12 @@ use std::{
 };
 
 #[test]
+fn retains_version_notes_for_the_details_panel(){
+    let versions=parse(br#"{"schema_version":1,"extensions":{"ares":{"version":"1.0.6","changelog":"Resume downloads."}}}"#).unwrap();
+    assert_eq!(versions.notes["ares"],"Resume downloads.");
+}
+
+#[test]
 fn compares_semantic_versions_without_false_updates() {
     let versions =
         parse(br#"{"schema_version":1,"extensions":{"nereus":{"version":"1.0.10+release"}}}"#)

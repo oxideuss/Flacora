@@ -7,7 +7,22 @@ use std::{collections::BTreeMap, io::Read};
 
 pub const FEED_URL: &str = "https://gist.githubusercontent.com/afkarxyz/62556be30c357c1e8cf02e8c546ea059/raw/extension-updates.json";
 const MAX_BYTES: u64 = 128 * 1024;
-pub type Versions = BTreeMap<String, Version>;
+#[derive(Default,Debug)]
+pub struct Versions{
+    versions:BTreeMap<String,Version>,
+    pub notes:BTreeMap<String,String>,
+}
+
+impl std::ops::Deref for Versions{
+    type Target=BTreeMap<String,Version>;
+    fn deref(&self)->&Self::Target{&self.versions}
+}
+
+impl FromIterator<(String,Version)> for Versions{
+    fn from_iter<T: IntoIterator<Item=(String,Version)>>(iter:T)->Self{
+        Self{versions:iter.into_iter().collect(),..Default::default()}
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CheckState {
@@ -27,6 +42,8 @@ struct Feed {
 #[derive(Deserialize)]
 struct Entry {
     version: String,
+    #[serde(default)]
+    changelog: String,
     #[serde(default)]
     legacy_fingerprints: Vec<String>,
 }
@@ -65,7 +82,7 @@ pub fn parse(bytes: &[u8]) -> Result<Versions, String> {
         return Err("The extension version feed uses an unsupported format.".into());
     }
     let total = feed.extensions.len();
-    let mut versions = Versions::new();
+    let mut versions = Versions::default();
     let mut first_error = None;
     for (id, entry) in feed.extensions {
         if let Err(err) = crate::extensions::valid_id(&id) {
@@ -76,9 +93,12 @@ pub fn parse(bytes: &[u8]) -> Result<Versions, String> {
         let trimmed = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
         match Version::parse(trimmed) {
             Ok(version) => {
-                versions.insert(id, version.clone());
+                if !entry.changelog.trim().is_empty(){
+                    versions.notes.insert(id.clone(),entry.changelog.trim().chars().take(2048).collect());
+                }
+                versions.versions.insert(id, version.clone());
                 for fingerprint in entry.legacy_fingerprints {
-                    if fingerprint.len()==64 && fingerprint.bytes().all(|byte|byte.is_ascii_hexdigit()) {versions.insert(format!("sha256:{}",fingerprint.to_ascii_lowercase()),version.clone());}
+                    if fingerprint.len()==64 && fingerprint.bytes().all(|byte|byte.is_ascii_hexdigit()) {versions.versions.insert(format!("sha256:{}",fingerprint.to_ascii_lowercase()),version.clone());}
                 }
             }
             Err(_) => {

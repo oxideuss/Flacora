@@ -380,6 +380,33 @@ fn job_validated_completes_downloader_and_lookup_jobs_off_the_ui_thread() {
 }
 
 #[test]
+fn lyrics_follow_tagging_only_for_the_chosen_provider_and_keep_queued_settings() {
+    for (provider, expected) in [(None, false), (Some("missing"), false), (Some("lrclib"), true)] {
+        let mut app = fixtures::app();
+        app.history.clear();
+        app.settings.auto_tag = true;
+        app.settings.lyrics.provider = provider.map(str::to_owned);
+        app.settings.lyrics.embed = true;
+        app.installed.extend(["tidal-web", "musixmatch", "lrclib"].map(fixtures::installed));
+        let id = running(&mut app);
+        app.settings.lyrics = Default::default();
+        let file = std::path::absolute("test.flac").unwrap();
+        app.apply(Msg::JobValidated(id, Ok(vec![file.to_string_lossy().into_owned()])));
+        assert_eq!(app.jobs.len(), if expected { 3 } else { 2 });
+        assert_eq!(app.jobs[1].extension.manifest.id, "tidal-web");
+        if expected {
+            assert_eq!(app.jobs[2].extension.manifest.id, "lrclib");
+            assert_eq!(app.jobs[2].lookup_file.as_ref(), Some(&file));
+            assert!(app.jobs[2].lyrics.embed);
+            app.jobs[1].status = Status::Running;
+            assert!(app.lookup_blocked(2));
+            app.jobs[1].status = Status::Failed("Test".into());
+            assert!(!app.lookup_blocked(2));
+        }
+    }
+}
+
+#[test]
 fn completed_downloads_can_queue_a_matching_web_tagger() {
     for (enabled, version, writes_tags, expected) in [
         (false, "1.0.1", true, false),

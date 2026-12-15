@@ -59,7 +59,7 @@ pub struct AppColors {
     /// Hover and press on danger icon buttons.
     pub danger_hover: Color,
     pub danger_pressed: Color,
-    toast_borders: [Color; 3],
+    toast_borders: [Color; 4],
     kinds: [[Color; 2]; 4],
     kind_tiles: [[Color; 2]; 4],
 }
@@ -95,7 +95,7 @@ impl AppColors {
             drop_target_active: k.c.layer_04.alpha(alpha.drop_target),
             danger_hover: k.c.danger.fg.alpha(alpha.danger_hover),
             danger_pressed: k.c.danger.fg.alpha(alpha.danger_pressed),
-            toast_borders: [k.c.success, k.c.warning, k.c.danger]
+            toast_borders: [k.c.success, k.c.warning, k.c.danger, k.c.info]
                 .map(|colors| colors.border.alpha(alpha.toast_border)),
             kinds: [pair(k.c.info), pair(k.c.danger), purple, pair(k.c.success)],
             kind_tiles,

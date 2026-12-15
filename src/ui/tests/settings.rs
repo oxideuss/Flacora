@@ -13,6 +13,28 @@ use crate::{fixtures, jobs::Status};
 use std::path::PathBuf;
 
 #[test]
+fn automatic_lyrics_and_embedding_are_independent_and_resettable() {
+    let mut rt = runtime_at(|s| {
+        fixtures::lyrics_settings(s);
+        s.settings.lyrics = Default::default();
+    }, (1080.0, 820.0));
+    tap(&mut rt, "auto-lyrics");
+    tap(&mut rt, "option-2");
+    assert_eq!(rt.state.settings.lyrics.provider.as_deref(), Some("musixmatch"));
+    assert!(!rt.state.settings.lyrics.embed);
+    tap(&mut rt, "embed-lyrics");
+    assert!(rt.state.settings.lyrics.embed);
+    tap(&mut rt, "auto-lyrics");
+    tap(&mut rt, "option-0");
+    assert!(rt.state.settings.lyrics.provider.is_none());
+    assert!(rt.state.settings.lyrics.embed);
+    tap(&mut rt, "reset-download-settings");
+    tap(&mut rt, "confirm-reset-download-settings");
+    assert_eq!(rt.state.settings.lyrics, Default::default());
+    assert!(runtime(fixtures::settings).find("auto-lyrics").is_none());
+}
+
+#[test]
 fn automatic_tagging_is_off_until_enabled() {
     let mut rt = runtime(fixtures::auto_tag_available_settings);
     let check_size = |rt: &Runtime<App>, thumb_size| {
@@ -72,7 +94,7 @@ fn settings_change_file_naming_and_folder_organization() {
     tap(&mut rt, "folders");
     tap(&mut rt, "option-2");
     assert_eq!(rt.state.settings.layout, crate::output::Layout {
-        filename: crate::output::Filename::TitleArtist, folders: crate::output::Folders::ArtistAlbum,
+        filename: crate::output::Filename::TitleArtist, folders: crate::output::Folders::ArtistAlbum, template: String::new(),
     });
 
     tap(&mut rt, "change-output");
@@ -81,6 +103,26 @@ fn settings_change_file_naming_and_folder_organization() {
     rt.resolve_file_dialog(Some(folder.clone())).unwrap();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.settings.output, folder);
+}
+
+#[test]
+fn custom_paths_preview_before_applying_and_reject_invalid_fields() {
+    let mut rt = runtime(fixtures::settings);
+    tap(&mut rt, "filename");
+    tap(&mut rt, "option-5");
+    assert!(rt.find("setting-template").is_some());
+    tap(&mut rt, "template-input");
+    rt.state.template_draft = rune::TextEdit::new("{bad}");
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.find("template-error").is_some());
+    rt.state.template_draft = rune::TextEdit::new("{disc:02}/{track:02} {title}");
+    rt.invalidate();
+    for _ in 0..40 {rt.frame(1.0/60.0);}
+    tap(&mut rt, "apply-template");
+    assert_eq!(rt.state.settings.layout.template, "{disc:02}/{track:02} {title}");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref()==Some("layout-preview")
+        && e.text.as_deref().is_some_and(|v|v.ends_with("01 Golden.flac"))));
 }
 
 #[test]
@@ -93,6 +135,7 @@ fn settings_preview_numbered_tracks_in_track_artist_and_album_folders() {
     assert_eq!(rt.state.settings.layout, crate::output::Layout {
         filename: crate::output::Filename::NumberedArtistTitle,
         folders: crate::output::Folders::TrackArtistAlbum,
+        template: String::new(),
     });
     let example = rt.state.settings.output.join("HUNTR_X").join("KPop Demon Hunters").join("01.HUNTR_X - Golden.flac");
     assert!(rt.elements().iter().any(|el| el.key.as_deref() == Some("layout-preview")
@@ -720,7 +763,7 @@ fn custom_pickers_and_selectable_cards_expose_astryx_accessibility_and_target_si
     let list = find_a11y(&tree, "default-tidal-list").expect("Tidal dropdown list");
     let picked = find_a11y(list, "option-2").expect("selected option");
     assert_eq!(picked.get("name").and_then(|v| v.as_str()), Some("Nereus"));
-    assert!(picked.get("states").and_then(|v| v.as_array()).is_some_and(|s| s.iter().any(|v| v.as_str() == Some("checked"))));
+    assert!(picked.get("states").and_then(|v| v.as_array()).is_some_and(|s| s.iter().any(|v| v.as_str() == Some("selected"))));
 
     // Selectable track card in Catalog Feed exposes checked state and 28px scroll buttons.
     let mut feed = runtime(fixtures::catalog_feed);

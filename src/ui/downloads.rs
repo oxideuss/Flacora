@@ -9,6 +9,7 @@ use crate::jobs::{Job, Status};
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, row, text};
 use crate::astryx::{Button, ButtonVariant, ControlSize, Menu, MenuItem, Placement, ScrollBar, SegmentedControl, Spinner, TextInput};
 use std::{borrow::Cow, rc::Rc};
+mod tools;
 
 pub fn page(s: &App, k: &'static Kit, overlays: &mut Vec<El>) -> El {
     let active = s.active_jobs();
@@ -16,6 +17,10 @@ pub fn page(s: &App, k: &'static Kit, overlays: &mut Vec<El>) -> El {
     let interrupted_count = s.jobs.iter().filter(|j| j.status == Status::Interrupted).count();
     let cancelled_count = s.jobs.iter().filter(|j| matches!(j.status, Status::Cancelled)).count();
     let mut actions = Vec::new();
+    if s.loaded {
+        actions.push(widgets::icon_button(k,"queue-options",&icons::CLOCK,"Schedule and Queue Options",App::toggle_queue_tools)
+            .expanded(s.automation.open));
+    }
     if active > 1 {
         actions.push(widgets::button(k, "cancel-all", "Cancel All", Some(&icons::SQUARE), ButtonVariant::Outline, |s: &mut App| {
             s.confirm_action = Some(ConfirmAction::CancelAll);
@@ -60,6 +65,9 @@ pub fn page(s: &App, k: &'static Kit, overlays: &mut Vec<El>) -> El {
     if !s.loaded || !s.installed.is_empty() || !s.jobs.is_empty() {
         page = page.child(composer(s, k));
     }
+    if s.automation.open || s.automation.start.is_some() || s.automation.low_space.is_some() {
+        page=page.child(tools::panel(s,k));
+    }
     page.child(body)
 }
 
@@ -98,7 +106,7 @@ fn duplicate_count(s: &App, links: &[&str]) -> usize {
         return 0;
     }
     let existing = s.library_url_set();
-    links.iter().filter(|url| existing.contains(**url)).count()
+    links.iter().filter(|url| existing.contains(&crate::destination::canonical(url))).count()
 }
 
 /// The link box, its route and the destination.
@@ -551,6 +559,13 @@ fn job_card(s: &App, k: &Kit, job: &Job, first_queued_id: Option<u64>) -> El {
         let url = crate::extensions::site_url(&manifest.description);
         let label = if manifest.can_write_tags() { "Tag Audio" } else { manifest.kind.label() };
         meta = meta.child(widgets::badge(k, label));
+        if let Some(outcome) = job.lyrics_outcome {
+            let status = match outcome {
+                crate::lyrics::Outcome::Embedded => "Embedded",
+                crate::lyrics::Outcome::Preserved => "Existing Lyrics Kept",
+            };
+            meta = meta.child(widgets::badge(k, status).key(format!("lyrics-result-{id}")));
+        }
         if let Some(url) = url {
             meta = meta.child(
                 Button::new(manifest.name.clone())
@@ -749,8 +764,9 @@ fn status(k: &Kit, job: &Job) -> El {
         Status::Choosing => (&icons::CHEVRONS_UP_DOWN, "Choose a Service", Some(k.c.info)),
         Status::Running => {
             return row()
+                .key(format!("status-{}", job.id))
                 .role("status")
-                .label("Downloading")
+                .label(job.stage.clone().unwrap_or_else(|| "Downloading".into()))
                 .gap(FLACORA.spacing.label)
                 .center_y()
                 .child(Spinner::new().size(FLACORA.spinner.inline).build(k));
@@ -778,7 +794,7 @@ fn actions(k: &Kit, job: &Job, first_queued_id: Option<u64>) -> El {
                     (&icons::PLAY, "Play")
                 };
                 actions = actions
-                    .child(widgets::icon_button(k, &format!("play-{id}"), glyph, label, move |s: &mut App| s.open(&play)))
+                    .child(widgets::icon_button(k, &format!("play-{id}"), glyph, label, move |s: &mut App| s.play_file(&play)))
                     .child(widgets::icon_button(k, &format!("reveal-{id}"), &icons::FOLDER, "Show in Folder", move |s: &mut App| {
                         s.reveal(&reveal)
                     }));

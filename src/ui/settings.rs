@@ -17,11 +17,27 @@ pub fn page(s: &App, k: &Kit, dark: bool, overlays: &mut Vec<El>) -> El {
     let defaults = store::Settings::default();
     let downloads_changed = s.settings.output != defaults.output
         || s.settings.layout != defaults.layout
-        || s.settings.auto_tag != defaults.auto_tag;
+        || s.settings.auto_tag != defaults.auto_tag
+        || s.settings.lyrics != defaults.lyrics;
     let appearance_changed = s.settings.theme != defaults.theme || s.settings.theme_preset != defaults.theme_preset;
-    let mut downloads = vec![folder_row(s, k), filename_row(s, k, overlays), folders_row(s, k, overlays), preview_row(s, k)];
+    let organization = if s.settings.layout.filename == Filename::Custom {
+        template_row(s, k)
+    } else {
+        folders_row(s, k, overlays)
+    };
+    let mut downloads = vec![folder_row(s, k), filename_row(s, k, overlays), organization, preview_row(s, k)];
     if s.download_tag_writers().next().is_some() {
         downloads.push(auto_tag_row(s, k));
+    }
+    if s.lyrics_providers().next().is_some() || s.settings.lyrics != defaults.lyrics {
+        downloads.push(auto_lyrics_row(s, k, overlays));
+        let label = "Embed Lyrics in FLAC";
+        downloads.push(setting(k, "setting-embed-lyrics", label,
+            "Also embed lyrics fetched automatically or from the Library. Keep the separate file and any existing lyrics tag.",
+            crate::astryx::switch(k, "embed-lyrics", label, s.settings.lyrics.embed, |s: &mut App| {
+                s.settings.lyrics.embed = !s.settings.lyrics.embed;
+                s.save_settings();
+            })));
     }
     let body = col()
         .key("settings-list")
@@ -88,7 +104,7 @@ fn reset_downloads_dialog(k: &Kit) -> El {
         k,
         "reset-download-settings",
         "Reset download settings?",
-        "This restores the default download folder, file naming, folder organization, and automatic tagging.".into(),
+        "This restores the default download folder, file naming, folder organization, tagging and lyrics settings.".into(),
         "reset-download-settings",
         cancel,
         reset,
@@ -192,7 +208,7 @@ fn filename_row(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
         .build(k, overlays,
             |s: &mut App, open| s.settings_picker_open = open.then_some("filename"),
             |s: &mut App, i| {
-                s.set_output_layout(Layout { filename: Filename::ALL[i], ..s.settings.layout });
+                s.set_output_layout(Layout { filename: Filename::ALL[i], ..s.settings.layout.clone() });
             },
         );
     setting(k, "setting-filename", "File Name", detail, control)
@@ -208,14 +224,35 @@ fn folders_row(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
         .build(k, overlays,
             |s: &mut App, open| s.settings_picker_open = open.then_some("folders"),
             |s: &mut App, i| {
-                s.set_output_layout(Layout { folders: Folders::ALL[i], ..s.settings.layout });
+                s.set_output_layout(Layout { folders: Folders::ALL[i], ..s.settings.layout.clone() });
             },
         );
     setting(k, "setting-folders", "Folder Organization", "Group new downloads inside the selected folder.", control)
 }
 
+fn template_row(s: &App, k: &Kit) -> El {
+    let input = crate::astryx::TextInput::new(&s.template_draft).label("Relative Path Template")
+        .on_edit(|s: &mut App| &mut s.template_draft)
+        .on_submit(|s: &mut App, _| s.apply_template())
+        .build(k).key("template-input").grow(1.0).min_w(0.0);
+    let validation = crate::output::template::preview(&s.template_draft.text);
+    let apply = widgets::button(k, "apply-template", "Apply", None, ButtonVariant::Submit, App::apply_template)
+        .disabled(validation.is_err() || s.settings.layout.template == s.template_draft.text);
+    let help = match validation {
+        Ok(_) => muted(k, "Use / for folders and {artist}, {album_artist}, {album}, {year}, {disc}, {track:02}, {title} or {original}."),
+        Err(error) => text(error).key("template-error").font(k.ty.small).color(k.c.danger.fg).wrap(),
+    };
+    col().key("setting-template").w_full().px(FLACORA.spacing.small).py(FLACORA.spacing.row).gap(FLACORA.spacing.small)
+        .child(row().w_full().gap(FLACORA.spacing.inline).center_y().child(input).child(apply)).child(help)
+}
+
 fn preview_row(s: &App, k: &Kit) -> El {
-    let example = layout_preview(&s.settings.output, s.settings.layout);
+    let example = if s.settings.layout.filename == Filename::Custom {
+        crate::output::template::preview(&s.template_draft.text).map(|parts| {
+            let file = parts.iter().fold(s.settings.output.clone(), |p, name| p.join(name));
+            format!("{}.flac", file.display())
+        }).unwrap_or_else(|_| "Fix the template to preview".to_owned())
+    } else { layout_preview(&s.settings.output, &s.settings.layout) };
     row()
         .key("setting-preview")
         .w_full()
@@ -267,6 +304,29 @@ fn auto_tag_row(s: &App, k: &Kit) -> El {
     setting(k, "setting-auto-tag", label,
         "Update tags and cover art on new FLACs with a matching Web extension.",
         crate::astryx::switch(k, "auto-tag", label, on, App::toggle_auto_tag))
+}
+
+fn auto_lyrics_row(s: &App, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let label = "Automatically Get Lyrics";
+    let mut labels = vec!["Off".to_owned()];
+    let mut ids = vec![None];
+    for item in s.lyrics_providers() {
+        labels.push(item.manifest.name.clone());
+        ids.push(Some(item.manifest.id.clone()));
+    }
+    let selected = ids.iter().position(|id| id == &s.settings.lyrics.provider).unwrap_or_else(|| {
+        labels.push("Unavailable".to_owned());
+        ids.push(s.settings.lyrics.provider.clone());
+        ids.len() - 1
+    });
+    let control = Dropdown::new("auto-lyrics", label, &labels).selected(selected)
+        .open(s.settings_picker_open == Some("auto-lyrics")).width(FLACORA.settings.default_picker_width)
+        .build(k, overlays, |s: &mut App, open| s.settings_picker_open = open.then_some("auto-lyrics"),
+            move |s: &mut App, index| {
+                s.settings.lyrics.provider.clone_from(&ids[index]);
+                s.save_settings();
+            });
+    setting(k, "setting-auto-lyrics", label, "Choose a lyrics extension for new downloads. It runs after automatic tagging.", control)
 }
 
 fn queue_startup_row(s: &App, k: &Kit) -> El {
@@ -328,7 +388,7 @@ fn retry_limit_row(s: &App, k: &Kit) -> El {
             .label("Automatic Attempt Limit").on_pick(|s: &mut App, index, _| s.set_retry_limit(index+1))))
 }
 
-fn layout_preview(output: &std::path::Path, layout: Layout) -> String {
+fn layout_preview(output: &std::path::Path, layout: &Layout) -> String {
     let stem = layout.filename.stem("HUNTR_X - Golden", "HUNTR_X", "Golden", Some(1));
     let file = format!("{stem}.flac");
     let path = match layout.folders {
@@ -395,7 +455,7 @@ fn default_rows(s: &App, k: &Kit, overlays: &mut Vec<El>) -> Vec<El> {
         ));
     }
     // The resolver to use when two or more are installed.
-    let mut resolvers: Vec<_> = s.installed.iter()
+    let mut resolvers: Vec<_> = s.enabled_extensions()
         .filter(|i| i.manifest.kind == Kind::Resolver && !i.manifest.requires_update())
         .collect();
     resolvers.sort_by_key(|i| (crate::extensions::rank(&i.manifest), i.manifest.name.to_lowercase()));
@@ -574,7 +634,7 @@ fn history_row(s: &App, k: &Kit) -> El {
         k,
         "setting-history",
         "Library History",
-        format!("{count} download{} remembered. Clearing it keeps the files.", if count == 1 { "" } else { "s" }),
+        format!("{count} track{} in the Library. Clearing it keeps the files.", if count == 1 { "" } else { "s" }),
         control,
     )
 }

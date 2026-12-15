@@ -6,12 +6,14 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::{NamedTempFile, TempDir};
+pub mod template;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Layout {
     pub filename: Filename,
     pub folders: Folders,
+    pub template: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -23,15 +25,17 @@ pub enum Filename {
     TitleArtist,
     Title,
     NumberedArtistTitle,
+    Custom,
 }
 
 impl Filename {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ExtensionDefault,
         Self::ArtistTitle,
         Self::TitleArtist,
         Self::Title,
         Self::NumberedArtistTitle,
+        Self::Custom,
     ];
 
     pub fn label(self) -> &'static str {
@@ -41,6 +45,7 @@ impl Filename {
             Self::TitleArtist => "Title - Artist",
             Self::Title => "Title Only",
             Self::NumberedArtistTitle => "01.Artist - Title",
+            Self::Custom => "Custom Template",
         }
     }
 
@@ -48,7 +53,7 @@ impl Filename {
         match (self, track) {
             (Self::NumberedArtistTitle, Some(track)) => format!("{track:02}.{artist} - {title}"),
             (Self::NumberedArtistTitle | Self::ArtistTitle, _) => format!("{artist} - {title}"),
-            (Self::ExtensionDefault, _) => original.to_owned(),
+            (Self::ExtensionDefault | Self::Custom, _) => original.to_owned(),
             (Self::TitleArtist, _) => format!("{title} - {artist}"),
             (Self::Title, _) => title.to_owned(),
         }
@@ -91,7 +96,7 @@ pub struct TrackNames {
 }
 
 impl Layout {
-    pub fn staging(self, output: &Path) -> io::Result<Option<TempDir>> {
+    pub fn staging(&self, output: &Path) -> io::Result<Option<TempDir>> {
         let output = std::path::absolute(output)?;
         fs::create_dir_all(&output)?;
         tempfile::Builder::new()
@@ -115,7 +120,7 @@ impl Layout {
 
     #[cfg(test)]
     pub fn place(
-        self,
+        &self,
         staging: TempDir,
         output: &Path,
         files: &[String],
@@ -134,7 +139,7 @@ impl Layout {
     }
 
     fn publish(
-        self,
+        &self,
         staging: &Path,
         output: &Path,
         files: &[String],
@@ -206,7 +211,7 @@ impl Layout {
         let track = tag("TRACKNUMBER").and_then(|value| {
             value.split('/').next()?.trim().parse::<u32>().ok().filter(|number| *number > 0)
         });
-        let stem = self.filename.stem(original, artist, title, track);
+        let mut stem = self.filename.stem(original, artist, title, track);
 
         let (folder_cap, file_cap) = match self.folders {
             Folders::Single => (160, 160),
@@ -215,7 +220,15 @@ impl Layout {
         };
         let mut directory = std::path::absolute(output)?;
         let base = directory.canonicalize()?;
-        if self.folders != Folders::Single {
+        if self.filename == Filename::Custom {
+            let mut parts = template::expand(&self.template, template::Fields {
+                artist, album_artist, title, album, original, track,
+                year: &tag("DATE").unwrap_or("Unknown").chars().take(4).collect::<String>(),
+                disc: tag("DISCNUMBER").and_then(|s| s.split('/').next()?.parse().ok()),
+            }).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+            stem = parts.pop().expect("template has a filename");
+            for name in parts { directory = subfolder(&directory, &name, &base)?; }
+        } else if self.folders != Folders::Single {
             let folder_artist = if self.folders == Folders::ArtistAlbum {
                 album_artist
             } else {
@@ -227,7 +240,7 @@ impl Layout {
                 &base,
             )?;
         }
-        if matches!(self.folders, Folders::ArtistAlbum | Folders::TrackArtistAlbum) {
+        if self.filename != Filename::Custom && matches!(self.folders, Folders::ArtistAlbum | Folders::TrackArtistAlbum) {
             directory = subfolder(
                 &directory,
                 &component_capped(album, "Unknown Album", folder_cap),
@@ -457,6 +470,7 @@ mod tests {
         let layout = Layout {
             filename: Filename::NumberedArtistTitle,
             folders: Folders::TrackArtistAlbum,
+            template: String::new(),
         };
         let cases = [
             (Some("1/12"), "01."),
@@ -509,6 +523,7 @@ mod tests {
         let layout = Layout {
             filename: Filename::Title,
             folders: Folders::ArtistAlbum,
+            template: String::new(),
         };
         let destination = root.path().join("HUNTR_X").join("Soundtrack");
         fs::create_dir_all(&destination).unwrap();
@@ -583,6 +598,7 @@ mod tests {
         let layout = Layout {
             filename: Filename::Title,
             folders: Folders::Single,
+            template: String::new(),
         };
         let stage = layout.staging(root.path()).unwrap().unwrap();
         fs::write(stage.path().join("track.flac"), b"fLaC").unwrap();

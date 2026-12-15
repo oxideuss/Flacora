@@ -96,7 +96,7 @@ impl Switch {
 
     /// [`Self::build`] whose toggle also gets the transaction.
     pub fn build_tx<S: 'static>(self, k: &Kit, toggle: impl Fn(&mut S, &mut Tx) + 'static) -> El {
-        self.finish(k, |switch| switch.on_press_tx(toggle))
+        self.finish(k, |switch| switch.on_press(toggle))
     }
 
     fn finish(self, k: &Kit, attach: impl FnOnce(El) -> El) -> El {
@@ -305,7 +305,7 @@ pub fn theme_option<S: 'static>(
         .radius(metrics.radius)
         .fill(if selected { k.c.layer_04 } else { k.c.bg_base })
         .border(LAYOUT.border.normal, if selected { k.c.border_focus } else { k.c.border_base })
-        .on_press_tx(select)
+        .on_press(select)
         .child(swatch.a11y_hidden())
         .child(text(preset.label()).font(k.ty.small_medium).color(k.c.text_strong).a11y_hidden());
     k.interactive(option)
@@ -357,6 +357,7 @@ impl Toast {
                 Tone::Success => ("Success", &icons::CIRCLE_CHECK, k.c.success),
                 Tone::Warning => ("Warning", &icons::TRIANGLE_ALERT, k.c.warning),
                 Tone::Error => ("Error", &icons::CIRCLE_X, k.c.danger),
+                Tone::Info => ("Info", &icons::CIRCLE_INFO, k.c.info),
             };
             let title = self.title.take().unwrap_or_else(|| title.to_owned());
             let glyph = self.glyph.unwrap_or(glyph);

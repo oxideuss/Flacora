@@ -8,7 +8,7 @@ use crate::{
     services::{self, Service},
     store::{self, ExtensionStatus, Installed, Theme, ThemePreset},
 };
-use rune::{FileDialogOptions, Tx};
+use rune::{FileDialogOptions, TextEdit, Tx};
 use std::path::PathBuf;
 
 impl App {
@@ -16,6 +16,8 @@ impl App {
         self.queue_menu_open = false;
         self.settings_picker_open = None;
         self.confirm_action = None;
+        self.browse.upgrade = None;
+        self.restore_extensions = None;
         self.flac_checker.detail = None;
     }
 
@@ -32,7 +34,7 @@ impl App {
 
     pub fn detect_service(&self, host: &str) -> Option<&'static Service> {
         services::detect(host).or_else(|| {
-            self.installed.iter().filter(|item| item.manifest.kind == Kind::Downloader)
+            self.enabled_extensions().filter(|item| item.manifest.kind == Kind::Downloader)
                 .filter_map(|item| services::by_name(&item.manifest.name)
                     .filter(|service| service.primary_host().is_none())
                     .map(|service| (service, &item.manifest.hosts)))
@@ -44,7 +46,7 @@ impl App {
         if service.primary_host().is_some() {
             return None;
         }
-        self.installed.iter().find(|item| item.manifest.kind == Kind::Downloader
+        self.enabled_extensions().find(|item| item.manifest.kind == Kind::Downloader
             && item.manifest.name.eq_ignore_ascii_case(service.name))
     }
 
@@ -78,9 +80,7 @@ impl App {
         if services::is_excluded_host(host) {
             return Vec::new();
         }
-        let mut found: Vec<&Installed> = self
-            .installed
-            .iter()
+        let mut found: Vec<&Installed> = self.enabled_extensions()
             .filter(|i| i.manifest.kind == Kind::Downloader && !i.manifest.requires_update() && extensions::host_matches(&i.manifest.hosts, host))
             .collect();
         found.sort_by_key(|i| (extensions::rank(&i.manifest), i.manifest.name.to_lowercase()));
@@ -115,7 +115,7 @@ impl App {
         if services::is_excluded_host(host) {
             return Vec::new();
         }
-        let mut found: Vec<&Installed> = self.installed.iter()
+        let mut found: Vec<&Installed> = self.enabled_extensions()
             .filter(|i| i.manifest.kind == Kind::Resolver && !i.manifest.requires_update() && !self.removing.contains(&i.manifest.id)
                 && extensions::host_matches(&i.manifest.hosts, host))
             .collect();
@@ -160,7 +160,7 @@ impl App {
     }
 
     pub fn route_needs_update(&self, host: &str) -> bool {
-        self.installed.iter().any(|item| {
+        self.enabled_extensions().any(|item| {
             matches!(item.manifest.kind, Kind::Downloader | Kind::Resolver)
                 && item.manifest.requires_update()
                 && extensions::host_matches(&item.manifest.hosts, host)
@@ -207,7 +207,9 @@ impl App {
         let defaults = store::Settings::default();
         self.settings.output = defaults.output;
         self.settings.layout = defaults.layout;
+        self.template_draft = TextEdit::default();
         self.settings.auto_tag = defaults.auto_tag;
+        self.settings.lyrics = defaults.lyrics;
         self.save_settings();
     }
 
@@ -227,8 +229,21 @@ impl App {
         self.save_settings();
     }
 
-    pub fn set_output_layout(&mut self, layout: crate::output::Layout) {
+    pub fn set_output_layout(&mut self, mut layout: crate::output::Layout) {
+        if layout.filename == crate::output::Filename::Custom {
+            if layout.template.is_empty() { layout.template = crate::output::template::DEFAULT.into(); }
+            self.template_draft = TextEdit::new(&layout.template);
+        }
         self.settings.layout = layout;
+        self.save_settings();
+    }
+
+    pub fn apply_template(&mut self) {
+        if let Err(message) = crate::output::template::preview(&self.template_draft.text) {
+            self.warn(message);
+            return;
+        }
+        self.settings.layout.template.clone_from(&self.template_draft.text);
         self.save_settings();
     }
 
@@ -527,7 +542,7 @@ impl App {
             .is_some_and(|info| {
                 info.sidecars
                     .iter()
-                    .any(|(label, _)| matches!(label.as_str(), "LRC" | "TTML" | "SRT"))
+                    .any(|(label, _)| matches!(label.as_str(), "LRC" | "TTML" | "SRT" | "TXT"))
             })
     }
 
@@ -607,6 +622,7 @@ impl App {
             ..Default::default()
         }
         .filter("CSV Spreadsheet (*.csv)", &["csv"])
+        .filter("Playlist (*.m3u8)", &["m3u8"])
         .filter("JSON (*.json)", &["json"]);
         tx.save_file(options, |s: &mut App, result, _| match result {
             Ok(Some(path)) => s.write_library_export(path),
@@ -617,11 +633,14 @@ impl App {
 
     fn write_library_export(&mut self, path: PathBuf) {
         let entries: Vec<Entry> = if !self.library_selected.is_empty() {
-            self.history
-                .iter()
-                .filter(|entry| self.library_selected.contains(&Self::entry_selection_key(entry)))
-                .cloned()
-                .collect()
+            let mut selected = self.library_selected.clone();
+            let mut result: Vec<_> = self.filtered_history().into_iter()
+                .filter(|(_,entry)|selected.remove(&Self::entry_selection_key(entry)))
+                .map(|(_,entry)|entry.clone())
+                .collect();
+            // Keep selected tracks that are hidden by a later filter.
+            result.extend(self.history.iter().filter(|entry|selected.contains(&Self::entry_selection_key(entry))).cloned());
+            result
         } else {
             self.filtered_history()
                 .into_iter()
@@ -726,6 +745,30 @@ impl App {
         }
     }
 
+    pub(crate) fn refresh_track_specs(&mut self, file: String) {
+        self.track_specs.remove(&file);
+        if self.track_inspector.as_ref().is_some_and(|(_, path)| path == &file) {
+            let path = PathBuf::from(&file);
+            self.background(move || Msg::TrackSpecs(file, library::read_track_specs(&path)));
+        }
+    }
+
+    pub fn embed_local_lyrics(&mut self, file: &str, sidecar: &str) {
+        let Ok(path) = std::path::absolute(file) else {
+            self.error("Could not resolve the track's file path.");
+            return;
+        };
+        if self.jobs.iter().any(|j| j.is_running() && j.lookup_file.as_ref() == Some(&path))
+            || !self.pending_writes.insert(path.clone())
+        {
+            self.warn("This track is being updated. Try again when it finishes.");
+            return;
+        }
+        let file = file.to_owned();
+        let lyrics = PathBuf::from(sidecar);
+        self.background(move || Msg::LocalLyrics(file, crate::lyrics::embed(&path, &lyrics, None).map_err(|e| e.to_string())));
+    }
+
     pub fn redownload_entry(&mut self, index: usize) {
         let Some(url) = self.history.get(index).map(|e| e.url.clone()).filter(|u| !u.trim().is_empty()) else {
             return;
@@ -736,28 +779,19 @@ impl App {
         self.enqueue();
     }
 
-    pub fn open_extension_data(&self, id: &str) {
-        let dir = self.paths.data(id);
-        self.background_opt(move || {
-            if let Err(error) = std::fs::create_dir_all(&dir) {
-                return Some(Msg::Error(format!("Could not prepare extension data folder: {error}")));
-            }
-            runner::open_path(&dir).err().map(Msg::Error)
-        });
-    }
-
     /// URLs of library entries whose main file is not known missing, for O(1) duplicate checks.
-    pub fn library_url_set(&self) -> std::collections::HashSet<&str> {
+    pub fn library_url_set(&self) -> std::collections::HashSet<String> {
         self.history
             .iter()
             .filter(|entry| {
-                !entry.url.is_empty()
-                    && entry
+                entry
                         .main_file()
                         .and_then(|f| self.library_files.get(f))
                         .is_none_or(|info| info.exists)
             })
-            .map(|entry| entry.url.as_str())
+            .flat_map(|entry| [entry.url.as_str(),entry.source_url.as_str()])
+            .filter(|url|!url.is_empty())
+            .map(crate::destination::canonical)
             .collect()
     }
 
@@ -765,11 +799,13 @@ impl App {
         if self.link.is_none() {
             return;
         }
+        let Some(db) = self.library_db.clone() else { return };
         if !self.history_save.request() {
             return;
         }
-        let (paths, history) = (self.paths.clone(), self.history.clone());
-        self.background(move || Msg::HistorySaved(library::save(&paths, &history)));
+        self.library_revision += 1;
+        let (revision, history) = (self.library_revision, self.history.clone());
+        self.background(move || Msg::HistorySaved(db.save(revision, &history)));
     }
 
     pub fn active_library_service(&self) -> Option<&str> {
@@ -800,6 +836,8 @@ impl App {
 
     /// History entries matching the service filter, status filter, and search box, sorted by `library_sort`.
     pub fn filtered_history(&self) -> Vec<(usize, &Entry)> {
+        use crate::library::browse::Group;
+        let duplicates = self.browse.duplicates.then(||self.duplicates());
         let query = self.search.text.trim();
         let service_filter = self.active_library_service();
         let status_filter = self.active_library_status_filter();
@@ -809,7 +847,12 @@ impl App {
             .history
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
+            .filter(|(index, e)| {
+                if self.browse.bits.is_some_and(|bits| bits != e.audio.bits)
+                    || self.browse.rate.is_some_and(|rate| rate != e.audio.sample_rate)
+                    || (self.browse.favorites && !e.favorite)
+                    || duplicates.as_ref().is_some_and(|set| !set.contains(index))
+                {return false;}
                 if let Some(svc) = service_filter
                     && !e.service.eq_ignore_ascii_case(svc)
                 {
@@ -824,7 +867,7 @@ impl App {
                 if query.is_empty() {
                     return true;
                 }
-                [&e.title, &e.artist, &e.album, &e.service, &e.extension, &e.quality].iter().any(|field| {
+                [&e.title, &e.artist, &e.album, &e.service, &e.extension, &e.quality, &e.audio.isrc, &e.audio.album_artist].iter().any(|field| {
                     if ascii {
                         contains_ignore_ascii_case(field, query)
                     } else {
@@ -837,6 +880,11 @@ impl App {
             LibrarySort::Newest => {}
             LibrarySort::Title => entries.sort_by_cached_key(|(_, e)| (e.title.to_lowercase(), e.artist.to_lowercase())),
             LibrarySort::Artist => entries.sort_by_cached_key(|(_, e)| (e.artist.to_lowercase(), e.title.to_lowercase())),
+        }
+        match self.browse.group {
+            Group::Tracks => {}
+            Group::Albums => entries.sort_by_cached_key(|(_,e)| (e.album_key(),e.audio.disc,e.audio.track)),
+            Group::Artists => entries.sort_by_cached_key(|(_,e)| e.artist.to_lowercase()),
         }
         entries
     }
@@ -851,6 +899,7 @@ impl App {
             return;
         }
         let serial = self.library_scan_serial;
+        self.index_audio();
         let paths: Vec<String> = self.history.iter().filter_map(|e| e.main_file().map(str::to_owned)).collect();
         self.background(move || Msg::LibraryFiles(serial, library::inspect_files(&paths)));
     }

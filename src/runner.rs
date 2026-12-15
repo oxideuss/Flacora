@@ -103,6 +103,7 @@ pub fn spawn_into(handle: JobHandle, spec: Spec, send: Arc<dyn Fn(JobEvent) + Se
     command
         .args(&spec.args)
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
+        .env("FLACORA_VERSION", crate::updates::CURRENT_VERSION)
         // Ask for @flacora event lines (track, progress, saved files).
         .env("FLACORA_EVENTS", "1")
         .current_dir(&spec.cwd)
@@ -422,14 +423,14 @@ mod tests {
         let spec = if cfg!(windows) {
             Spec {
                 program: PathBuf::from("cmd"),
-                args: vec!["/C".into(), "echo hello".into()],
+                args: vec!["/C".into(), "echo hello %FLACORA_VERSION%".into()],
                 env: Vec::new(),
                 cwd: dir.path().to_path_buf(),
             }
         } else {
             Spec {
                 program: PathBuf::from("sh"),
-                args: vec!["-c".into(), "echo hello".into()],
+                args: vec!["-c".into(), "echo hello $FLACORA_VERSION".into()],
                 env: Vec::new(),
                 cwd: dir.path().to_path_buf(),
             }
@@ -439,7 +440,7 @@ mod tests {
         let mut exited_ok = false;
         while let Ok(event) = rx.recv_timeout(Duration::from_secs(5)) {
             match event {
-                JobEvent::Line(l) if l == "hello" => saw_hello = true,
+                JobEvent::Line(l) if l == concat!("hello ", env!("CARGO_PKG_VERSION")) => saw_hello = true,
                 JobEvent::Exit(Ok(0)) => {
                     exited_ok = true;
                     break;

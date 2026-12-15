@@ -13,6 +13,10 @@ pub struct Snapshot {
     version: u32,
     revision: u64,
     paused: bool,
+    #[serde(default)]
+    start: Option<u64>,
+    #[serde(default)]
+    after: crate::automation::After,
     next_id: u64,
     jobs: Vec<StoredJob>,
     #[serde(default)]
@@ -42,6 +46,10 @@ struct StoredJob {
     output: PathBuf,
     layout: crate::output::Layout,
     auto_tag: bool,
+    #[serde(default)]
+    lyrics: crate::lyrics::Preferences,
+    #[serde(default)]
+    lyrics_outcome: Option<crate::lyrics::Outcome>,
     status: Status,
     title: Option<String>,
     artist: Option<String>,
@@ -106,6 +114,8 @@ fn snapshot(app: &App) -> Snapshot {
         manifest.env.clear();
         for option in &mut manifest.options { option.args.clear(); }
         manifest.executable.clear();
+        manifest.sha256=None;
+        manifest.changelog.clear();
         manifest.status.clear();
         manifest.resume_args.clear();
         manifest.status_url = None;
@@ -116,7 +126,8 @@ fn snapshot(app: &App) -> Snapshot {
             options: if job.option_values.is_empty() { jobs::option_values(&job.extension.manifest, &job.picks) } else { job.option_values.clone() },
             options_need_review: job.options_need_review,
             control: job.control.clone(),
-            output: job.output.clone(), layout: job.layout, auto_tag: job.auto_tag,
+            output: job.output.clone(), layout: job.layout.clone(), auto_tag: job.auto_tag,
+            lyrics: job.lyrics.clone(), lyrics_outcome: job.lyrics_outcome,
             status: if job.cancelling { Status::Cancelled } else { job.status.clone() },
             title: job.title.clone(), artist: job.artist.clone(), album: job.album.clone(),
             quality: job.quality.clone(), cover: job.cover.clone(),
@@ -133,7 +144,7 @@ fn snapshot(app: &App) -> Snapshot {
             resolved: job.resolved.as_ref().map(|(name, service)| (name.clone(), service.map(|service| service.key.into()))),
         }
     }).collect();
-    Snapshot { version: VERSION, revision: 0, paused: app.queue_paused, next_id: app.next_job, jobs, cooldowns: app.provider_cooldowns.clone() }
+    Snapshot { version: VERSION, revision: 0, paused: app.queue_paused, start:app.automation.start,after:app.automation.after,next_id: app.next_job, jobs, cooldowns: app.provider_cooldowns.clone() }
 }
 
 pub fn save(paths: &Paths, bytes: &[u8]) -> Result<(), String> {
@@ -177,6 +188,8 @@ impl App {
             job.output = stored.output;
             job.layout = stored.layout;
             job.auto_tag = stored.auto_tag;
+            job.lyrics = stored.lyrics;
+            job.lyrics_outcome = stored.lyrics_outcome;
             job.status = if stored.status == Status::Running { Status::Interrupted } else { stored.status };
             if job.status == Status::Interrupted { crate::workflow::finish_attempt(&mut job, "interrupted", None); }
             job.title = stored.title; job.artist = stored.artist; job.album = stored.album;
@@ -206,8 +219,11 @@ impl App {
         }
         self.next_job = snapshot.next_id.max(self.jobs.iter().map(|job| job.id.saturating_add(1)).max().unwrap_or(1)).max(1);
         let unfinished = self.jobs.iter().any(|job| !matches!(job.status, Status::Done | Status::Cancelled | Status::Failed(_)));
-        self.queue_paused = snapshot.paused || (unfinished && !self.settings.resume_queue_on_start);
-        if self.settings.resume_queue_on_start && !snapshot.paused {
+        self.automation.start=snapshot.start;
+        self.automation.after=snapshot.after;
+        let auto=self.settings.resume_queue_on_start || snapshot.start.is_some();
+        self.queue_paused = snapshot.paused || (unfinished && !auto);
+        if auto && !snapshot.paused {
             for job in &mut self.jobs {
                 if job.status == Status::Interrupted && job.control.recovery.is_none() { job.status = Status::Queued; }
             }
@@ -297,6 +313,25 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_work_keeps_its_explicit_start_and_completion_action() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {root: temp.path().to_owned()};
+        let mut app = crate::fixtures::app();
+        let start = jobs::now() + 3600;
+        app.automation.start = Some(start);
+        app.automation.after = crate::automation::After::Notify;
+        crate::fixtures::job(&mut app,"nereus","https://tidal.com/track/1",Status::Queued);
+        save(&paths,&serde_json::to_vec(&snapshot(&app)).unwrap()).unwrap();
+        let mut restored = crate::fixtures::app();
+        restored.paths = paths.clone();
+        restored.restore_queue(load(&paths).unwrap());
+        assert_eq!(restored.automation.start,Some(start));
+        assert_eq!(restored.automation.after,crate::automation::After::Notify);
+        assert!(!restored.queue_paused);
+        assert_eq!(restored.jobs[0].status,Status::Queued);
+    }
+
+    #[test]
     fn only_one_window_can_own_the_work_list() {
         let temp = tempfile::tempdir().unwrap(); let paths = Paths { root: temp.path().into() };
         let first = load(&paths).unwrap();
@@ -328,6 +363,7 @@ mod tests {
         app.paths = Paths { root: temp.path().into() };
         let first = crate::fixtures::job(&mut app, "nereus", "https://tidal.com/track/1", Status::Running);
         app.jobs[0].original_url = "https://open.spotify.com/track/original".into();
+        app.jobs[0].lyrics = crate::lyrics::Preferences { provider: Some("lrclib".into()), embed: true };
         crate::fixtures::job(&mut app, "apollo", "https://open.qobuz.com/track/2", Status::Failed("Service unavailable".into()));
         crate::fixtures::job(&mut app, "odesli", "https://open.spotify.com/track/3", Status::Choosing);
         let mut stored = snapshot(&app); stored.revision = 4;
@@ -339,6 +375,7 @@ mod tests {
         assert_eq!(restored.jobs[0].id, first);
         assert_eq!(restored.jobs[0].status, Status::Interrupted);
         assert_eq!(restored.jobs[0].original_url, "https://open.spotify.com/track/original");
+        assert_eq!(restored.jobs[0].lyrics, app.jobs[0].lyrics);
         assert!(matches!(restored.jobs[1].status, Status::Failed(_)));
         assert_eq!(restored.jobs[2].status, Status::Choosing);
         assert!(restored.jobs.iter().all(|job| job.handle.is_none()));
@@ -388,7 +425,8 @@ mod tests {
         save(&paths,&serde_json::to_vec(&snapshot(&old)).unwrap()).unwrap();
         let mut installed=crate::fixtures::installed("hera");installed.manifest.legacy_fingerprints=vec![crate::extensions::identity_fingerprint("previous-downloader"),crate::extensions::identity_fingerprint("Previous Downloader")];
         let mut restored=crate::fixtures::app();restored.paths=paths.clone();
-        restored.apply(Msg::Loaded{installed:vec![installed],settings:old.settings.clone(),history:old.history.clone(),queue:load(&paths)});
+        let db = crate::library::load(&paths).unwrap().0;
+        restored.apply(Msg::Loaded{installed:vec![installed],settings:Box::new(old.settings.clone()),history:Ok((db,old.history.clone())),queue:load(&paths)});
         assert_eq!(restored.jobs[0].extension.manifest.id,"hera");assert!(matches!(restored.jobs[0].status,Status::Failed(_)));
         assert_eq!(restored.jobs[0].control.attempts[0].extension_id,"hera");assert_eq!(restored.settings.preferred["tidal"],"hera");
         assert_eq!(restored.settings.options["hera/quality"],"hires");assert_eq!(restored.history[0].extension,"Hera");
