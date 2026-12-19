@@ -507,9 +507,34 @@ fn track_inspector_panel(s: &App, k: &Kit, index: usize, entry: &Entry, file: &s
             .child(text(label.to_owned()).font(k.ty.small_medium).color(k.c.text_muted).w(FLACORA.library.lookup_label_width))
             .child(text(value).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
     };
+    // Lyrics files beside the FLAC that can be embedded, once its tags show none are.
+    let sidecars: Vec<(String, String)> = match (s.track_specs.get(file), s.library_files.get(file)) {
+        (Some(Some(specs)), Some(info)) if !specs.embedded_lyrics && entry.flac_file() == Some(file) => info
+            .sidecars
+            .iter()
+            .filter(|(format, _)| matches!(format.as_str(), "LRC" | "TTML" | "TXT"))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let busy = std::path::absolute(file).is_ok_and(|path| s.pending_writes.contains(&path));
+    let embed: Vec<El> = sidecars
+        .iter()
+        .map(|(format, path)| {
+            let (audio, lyrics) = (file.to_owned(), path.clone());
+            widgets::button(k, &format!("embed-{index}-{}", format.to_lowercase()), &format!("Embed {format}"),
+                Some(&icons::MIC_VOCAL), ButtonVariant::Outline, move |s: &mut App| s.embed_local_lyrics(&audio, &lyrics))
+                .disabled(busy)
+                .help("Copy lyrics into the FLAC and keep the separate file.")
+        })
+        .collect();
+    // Actions sit above the table so they never split its label column.
+    details = details.child(browse::track_actions(s, k, index, entry).children(embed)).child(Divider::horizontal().build(k));
     details = details.child(spec_row("File", file.to_owned()));
     if let Some(summary)=&entry.verification{details=details.child(spec_row("Verification",summary.clone()));}
-    details = details.child(browse::track_actions(s,k,index,entry));
+    if let Some(progress) = s.album_progress().remove(&entry.album_key()) {
+        details = details.child(spec_row("Album Progress", progress));
+    }
     match s.track_specs.get(file) {
         None => {
             details = details.child(
@@ -554,25 +579,10 @@ fn track_inspector_panel(s: &App, k: &Kit, index: usize, entry: &Entry, file: &s
             }
             if specs.embedded_lyrics {
                 details = details.child(spec_row("Lyrics", "Embedded in FLAC".into()).key(format!("embedded-lyrics-{index}")));
-            } else if entry.flac_file() == Some(file) && let Some(info) = s.library_files.get(file) {
-                let mut buttons = row().gap(FLACORA.spacing.inline).center_y().flex_wrap();
-                let mut available = false;
-                for (format, path) in &info.sidecars {
-                    if !matches!(format.as_str(), "LRC" | "TTML" | "TXT") { continue; }
-                    let audio = file.to_owned();
-                    let lyrics = path.clone();
-                    let busy = std::path::absolute(&audio).is_ok_and(|path| s.pending_writes.contains(&path));
-                    let key = format!("embed-{index}-{}", format.to_lowercase());
-                    buttons = buttons.child(widgets::button(k, &key, &format!("Embed {format}"), Some(&icons::MIC_VOCAL),
-                        ButtonVariant::Neutral, move |s: &mut App| s.embed_local_lyrics(&audio, &lyrics))
-                        .disabled(busy).help("Copy lyrics into the FLAC and keep the separate file."));
-                    available = true;
-                }
-                if available {
-                    details = details.child(row().w_full().gap(FLACORA.spacing.inline).center_y()
-                        .child(text("Lyrics").font(k.ty.small_medium).color(k.c.text_muted).w(FLACORA.library.lookup_label_width))
-                        .child(buttons));
-                }
+            } else if !sidecars.is_empty() {
+                let formats: Vec<&str> = sidecars.iter().map(|(format, _)| format.as_str()).collect();
+                let noun = if formats.len() == 1 { "file" } else { "files" };
+                details = details.child(spec_row("Lyrics", format!("Separate {} {noun}", formats.join(", "))));
             }
             if !entry.extension.is_empty() {
                 details = details.child(spec_row("Downloaded With", entry.extension.clone()));

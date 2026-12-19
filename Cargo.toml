@@ -4,12 +4,13 @@ default-members = ["."]
 
 [package]
 name = "flacora"
-version = "1.0.8"
+version = "1.0.9"
 edition = "2024"
 license = "MIT"
 description = "Flacora: Download tracks in true FLAC from Tidal, Qobuz, Amazon Music & Deezer — no account required."
 
 [dependencies]
+flate2 = "1"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 httpdate = "1.0"
 md-5 = "0.10.6"
@@ -28,6 +29,7 @@ serde_json = "1"
 sha2 = "0.10"
 symphonia-bundle-flac = "0.6.1"
 symphonia-core = "0.6.1"
+tar = "0.4"
 tempfile = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }

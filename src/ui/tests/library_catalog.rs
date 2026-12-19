@@ -769,6 +769,25 @@ fn upgrading_requires_an_explicit_decision() {
 }
 
 #[test]
+fn track_details_put_actions_above_the_spec_table() {
+    let mut rt = runtime_at(fixtures::library_upgrade, (1180., 900.));
+    rt.state.browse.upgrade = None;
+    rt.frame(1.0 / 60.0);
+    let (_, actions) = rt.find("favorite-0").unwrap();
+    let elements = rt.elements();
+    let top = |label: &str| elements.iter().find(|e| e.text.as_deref() == Some(label)).unwrap_or_else(|| panic!("{label}")).rect[1];
+    assert!(actions < top("File") && actions < top("Album Progress"));
+    assert!(elements.iter().any(|e| e.text.as_deref() == Some("3/14 tracks")), "album progress is a spec row");
+
+    let rt = runtime(fixtures::library_local_lyrics);
+    let (_, embed) = rt.find("embed-0-lrc").unwrap();
+    let (_, favorite) = rt.find("favorite-0").unwrap();
+    let elements = rt.elements();
+    let lyrics = elements.iter().find(|e| e.text.as_deref() == Some("Separate LRC file")).expect("lyrics is a text row");
+    assert!((embed - favorite).abs() < 1.0 && embed < lyrics.rect[1], "embed sits in the action toolbar");
+}
+
+#[test]
 fn library_groups_favorites_grid_duplicates_and_resolution_filters() {
     let mut rt=runtime_at(fixtures::library_albums,(1180.,900.));
     assert!(rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|v|v.contains("3/14 tracks"))));

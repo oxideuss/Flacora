@@ -509,6 +509,17 @@ fn queue_cards_offer_the_actions_their_state_allows() {
 }
 
 #[test]
+fn details_open_a_long_virtualized_log() {
+    let mut rt = runtime_at(fixtures::queue_long_log, (1080.0, 1600.0));
+    assert!(rt.find("log-view-5").is_none(), "details start closed");
+    tap(&mut rt, "log-5");
+    assert!(rt.state.jobs[4].show_log);
+    rt.frame(0.6);
+    assert!(rt.find("log-view-5").is_some() && rt.find("log-scroll-5").is_some());
+    assert!(rt.find("log-line-5-40").is_some(), "the log sticks to its last line");
+}
+
+#[test]
 fn the_download_error_banner_retries_the_failed_job() {
     let mut rt = runtime_at(fixtures::queue, (1080.0, 1024.0));
     let elements = rt.elements();

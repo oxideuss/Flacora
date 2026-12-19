@@ -864,6 +864,7 @@ fn log(k: &Kit, job: &Job) -> El {
             .w_full()
             .px(FLACORA.spacing.group)
             .py(FLACORA.spacing.small)
+            .growth(GrowthSpec::default())
             .virtual_rows(
                 job.log.len(),
                 20.0,

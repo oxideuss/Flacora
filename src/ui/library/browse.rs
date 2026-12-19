@@ -195,9 +195,6 @@ pub(super) fn track_actions(s: &App, k: &Kit, index: usize, entry: &Entry) -> El
             ButtonVariant::Outline,
             move |s: &mut App| s.toggle_favorite(index),
         ));
-    if let Some(progress) = s.album_progress().remove(&entry.album_key()) {
-        controls = controls.child(widgets::badge(k, progress));
-    }
     if entry.flac_file().is_some() {
         controls = controls.child(widgets::button(
             k,

@@ -4,6 +4,7 @@
 mod actions;
 mod notifications;
 
+pub use actions::HelperAction;
 pub use notifications::{Notification, NotificationKind, UndoAction};
 
 use crate::{
@@ -108,6 +109,10 @@ pub enum Msg {
     Removed(String, Result<(), String>),
     ExtensionsRemoved(Vec<(String, Result<(), String>)>),
     Tools(store::HelperPaths, Tools),
+    /// Newest helper builds; `true` when the user asked for the check.
+    HelpersChecked(bool, Result<crate::helpers::Latest, String>),
+    HelperProgress(crate::helpers::Helper, f32),
+    HelperInstalled(crate::helpers::Helper, Result<String, String>),
     UpdateChecked(Option<updates::Release>),
     ManualUpdateChecked(Result<Option<updates::Release>, String>),
     ExtensionVersionsChecked(Result<Versions, String>),
@@ -231,6 +236,10 @@ pub struct App {
     pub(crate) image_order: VecDeque<String>,
     pub image_cache: Option<ImageCache>,
     pub tools: Option<Tools>,
+    /// Newest published helper builds, once checked.
+    pub helper_latest: Option<crate::helpers::Latest>,
+    /// Helpers being installed, with download progress from 0 to 1.
+    pub helper_installs: BTreeMap<crate::helpers::Helper, f32>,
     pub available_update: Option<updates::Release>,
     pub checking_app_update: bool,
     pub extension_versions: Versions,
@@ -329,6 +338,8 @@ impl Default for App {
             image_order: VecDeque::new(),
             image_cache: None,
             tools: None,
+            helper_latest: None,
+            helper_installs: BTreeMap::new(),
             available_update: None,
             checking_app_update: false,
             extension_versions: Versions::default(),
@@ -398,6 +409,9 @@ impl App {
         let paths = self.paths.clone();
         self.background(move || {
             store::cleanup_stale_temps(&paths);
+            // Nothing runs yet, so versions replaced by an update can go.
+            crate::helpers::remove_old(&paths, crate::helpers::Helper::Browser);
+            crate::helpers::remove_old(&paths, crate::helpers::Helper::Ffmpeg);
             Msg::Loaded {
                 installed: store::load_installed(&paths),
                 settings: Box::new(store::load_settings(&paths)),
@@ -407,6 +421,7 @@ impl App {
         });
         self.background(|| Msg::UpdateChecked(updates::check()));
         self.check_extension_updates();
+        self.check_helpers(false);
     }
 
     pub fn check_extension_updates(&mut self) {
@@ -449,6 +464,7 @@ impl App {
                 msg,
                 Msg::Loaded { .. }
                     | Msg::Tools(..)
+                    | Msg::HelpersChecked(false, _)
                     | Msg::UpdateChecked(_)
                     | Msg::ExtensionVersionsChecked(_)
                     | Msg::LibraryFiles(_, _)
@@ -572,6 +588,17 @@ impl App {
                     self.tools = Some(tools);
                 }
             }
+            Msg::HelpersChecked(manual, result) => match result {
+                Ok(latest) => self.helper_latest = Some(latest),
+                Err(error) if manual => self.warn(error),
+                Err(_) => {}
+            },
+            Msg::HelperProgress(helper, progress) => {
+                if let Some(value) = self.helper_installs.get_mut(&helper) {
+                    *value = progress;
+                }
+            }
+            Msg::HelperInstalled(helper, result) => self.helper_installed(helper, result),
             Msg::UpdateChecked(release) => self.available_update = release,
             Msg::ManualUpdateChecked(result) => {
                 self.checking_app_update = false;

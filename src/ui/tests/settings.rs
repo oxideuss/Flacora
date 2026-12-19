@@ -9,7 +9,7 @@ fn restored_queue_startup_is_an_explicit_saved_setting() {
     tap(&mut rt, "reset-queue");
     assert!(!rt.state.settings.resume_queue_on_start);
 }
-use crate::{fixtures, jobs::Status};
+use crate::{app::Msg, fixtures, helpers::Helper, jobs::Status};
 use std::path::PathBuf;
 
 #[test]
@@ -240,6 +240,60 @@ fn settings_shows_browser_status_without_a_remove_action() {
         }));
         assert!(rt.find("remove-browser").is_none());
     }
+}
+
+#[test]
+fn newer_helper_builds_offer_an_update_that_shows_progress() {
+    let mut rt = runtime_at(fixtures::settings_helper_updates, (1080.0, 1360.0));
+    tap(&mut rt, "nav-downloads");
+    tap(&mut rt, "nav-settings");
+    let has_text = |rt: &Runtime<App>, path: &str, value: &str| {
+        rt.elements().iter().any(|el| el.path.contains(path) && el.text.as_deref() == Some(value))
+    };
+    assert!(has_text(&rt, "/setting-ffmpeg/", "Update Available"));
+    assert!(has_text(&rt, "/setting-ffmpeg/", "9.0 → 9.1"));
+    assert!(has_text(&rt, "/setting-browser/", "145.0.7632.159.7 → 159.0.8154.58.1"));
+    tap(&mut rt, "update-browser");
+    assert_eq!(rt.state.helper_installs.get(&Helper::Browser), Some(&0.0));
+    rt.frame(0.0);
+    assert!(rt.find("update-browser").is_none());
+    assert!(rt.find("helper-progress-browser").is_some());
+    assert!(has_text(&rt, "/setting-browser/", "Updating 0%"));
+    assert!(rt.find("update-ffmpeg").is_some());
+
+    rt.state.apply(Msg::HelperInstalled(Helper::Browser, Ok("159.0.8154.58.1".into())));
+    assert!(rt.state.helper_installs.is_empty());
+    assert!(rt.state.info.is_some());
+}
+
+#[test]
+fn helpers_offer_installs_but_leave_chosen_and_current_builds_alone() {
+    let latest = fixtures::settings_helper_updates_latest();
+    let mut rt = runtime_at(fixtures::settings_without_browser, (1080.0, 1360.0));
+    rt.state.helper_latest = Some(latest.clone());
+    tap(&mut rt, "nav-downloads");
+    tap(&mut rt, "nav-settings");
+    assert!(rt.find("install-browser").is_some());
+    assert!(rt.elements().iter().any(|el| el.path.contains("/setting-browser/") && el.text.as_deref() == Some("Not Installed")));
+
+    let mut rt = runtime_at(fixtures::settings_helper_overrides, (1080.0, 1360.0));
+    rt.state.helper_latest = Some(latest.clone());
+    tap(&mut rt, "nav-downloads");
+    tap(&mut rt, "nav-settings");
+    assert!(rt.find("update-browser").is_none() && rt.find("update-ffmpeg").is_none());
+
+    let mut rt = runtime_at(fixtures::settings, (1080.0, 1360.0));
+    let mut current = latest;
+    current.ffmpeg.as_mut().unwrap().version = "9.0".into();
+    current.browser.as_mut().unwrap().version = "145.0.7632.159.7".into();
+    rt.state.helper_latest = Some(current);
+    tap(&mut rt, "nav-downloads");
+    tap(&mut rt, "nav-settings");
+    assert!(rt.find("update-browser").is_none() && rt.find("update-ffmpeg").is_none());
+    // FFmpeg found on PATH is not Flacora's to update.
+    rt.state.tools.as_mut().unwrap().ffmpeg_managed = None;
+    rt.state.helper_latest = Some(fixtures::settings_helper_updates_latest());
+    assert!(rt.state.helper_action(Helper::Ffmpeg).is_none());
 }
 
 #[test]

@@ -3,6 +3,7 @@
 use super::{App, LibrarySort, LibraryStatusFilter, Msg, RESOLVER_KEY, SaveState, UndoAction};
 use crate::{
     extensions::{self, Kind},
+    helpers::Helper,
     library::{self, Entry},
     package_picker, runner,
     services::{self, Service},
@@ -10,6 +11,13 @@ use crate::{
 };
 use rune::{FileDialogOptions, TextEdit, Tx};
 use std::path::PathBuf;
+
+/// The button a helper's settings row shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelperAction {
+    Install,
+    Update,
+}
 
 impl App {
     pub fn dismiss_page_overlays(&mut self) {
@@ -374,6 +382,62 @@ impl App {
     fn helpers_changed(&mut self) {
         self.tools = None;
         self.save_settings();
+        self.refresh_tools();
+    }
+
+    /// Looks up the newest CloakBrowser and FFmpeg builds.
+    pub fn check_helpers(&self, manual: bool) {
+        self.background(move || Msg::HelpersChecked(manual, crate::helpers::check()));
+    }
+
+    /// What the helper's row offers: installing the newest build, or updating to it.
+    /// Nothing for a chosen folder or executable, or FFmpeg found on PATH.
+    pub fn helper_action(&self, helper: Helper) -> Option<(HelperAction, &crate::helpers::Build)> {
+        let build = self.helper_latest.as_ref()?.get(helper)?;
+        let tools = self.tools.as_ref()?;
+        let installed = match helper {
+            Helper::Browser if self.settings.helpers.browser_executable.is_some() => return None,
+            Helper::Browser => tools.browser.as_deref(),
+            Helper::Ffmpeg if self.settings.helpers.ffmpeg_dir.is_some() => return None,
+            Helper::Ffmpeg if tools.ffmpeg.is_some() && tools.ffmpeg_managed.is_none() => return None,
+            Helper::Ffmpeg => tools.ffmpeg_managed.as_deref(),
+        };
+        match installed {
+            None => Some((HelperAction::Install, build)),
+            Some(version) if crate::helpers::is_newer(&build.version, version) => Some((HelperAction::Update, build)),
+            Some(_) => None,
+        }
+    }
+
+    pub fn install_helper(&mut self, helper: Helper) {
+        if self.helper_installs.contains_key(&helper) {
+            return;
+        }
+        let Some((_, build)) = self.helper_action(helper) else { return };
+        let build = build.clone();
+        self.helper_installs.insert(helper, 0.0);
+        let Some(link) = &self.link else { return };
+        let (send, paths) = (link.sender(), self.paths.clone());
+        std::thread::spawn(move || {
+            let mut shown = u64::MAX;
+            let result = crate::helpers::install(&paths, helper, &build, |done, total| {
+                let percent = done.min(total) * 100 / total.max(1);
+                if percent != shown {
+                    shown = percent;
+                    send(Msg::HelperProgress(helper, percent as f32 / 100.0));
+                }
+            });
+            send(Msg::HelperInstalled(helper, result));
+        });
+    }
+
+    pub(crate) fn helper_installed(&mut self, helper: Helper, result: Result<String, String>) {
+        self.helper_installs.remove(&helper);
+        match result {
+            // Extensions use the newest install from now on; older ones go at the next start.
+            Ok(version) => self.success(format!("{} {version} is installed.", helper.name())),
+            Err(error) => self.error(error),
+        }
         self.refresh_tools();
     }
 

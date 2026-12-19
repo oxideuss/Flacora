@@ -13,6 +13,7 @@ mod extension_updates;
 mod management;
 mod fixtures;
 mod flac_checker;
+mod helpers;
 mod astryx;
 use astryx::icons;
 mod jobs;
@@ -211,6 +212,7 @@ fn main() {
             ("downloads-batch-input", fixtures::downloads_batch_input),
             ("queue", fixtures::queue),
             ("queue-schedule", fixtures::queue_schedule),
+            ("queue-long-log", fixtures::queue_long_log),
             ("queue-actions", fixtures::queue_actions),
             ("queue-cancel-confirmation", fixtures::queue_cancel_confirmation),
             ("queue-indeterminate", fixtures::queue_indeterminate),
@@ -302,6 +304,8 @@ fn main() {
             ("settings-without-ffmpeg", fixtures::settings_without_ffmpeg),
             ("settings-without-browser", fixtures::settings_without_browser),
             ("settings-helper-overrides", fixtures::settings_helper_overrides),
+            ("settings-helper-updates", fixtures::settings_helper_updates),
+            ("settings-helper-updating", fixtures::settings_helper_updating),
             ("flac-checker", fixtures::flac_checker_empty),
             ("flac-checker-dragging", fixtures::flac_checker_dragging),
             ("flac-checker-results", fixtures::flac_checker_results),

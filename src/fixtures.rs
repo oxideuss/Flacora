@@ -38,7 +38,7 @@ pub fn app() -> App {
     app.paths = Paths { root: PathBuf::from("C:/Users/you/AppData/Local/Flacora") };
     app.loaded = true;
     app.installed = installed;
-    app.tools = Some(Tools { ffmpeg: Some("9.0".into()), browser: Some("145.0.7632.159.7".into()) });
+    app.tools = Some(Tools { ffmpeg: Some("9.0".into()), ffmpeg_managed: Some("9.0".into()), browser: Some("145.0.7632.159.7".into()) });
     app.history = history();
     app.settings.output = PathBuf::from("C:\\Users\\you\\Music\\Flacora");
     app
@@ -195,6 +195,15 @@ pub fn queue(s: &mut App) {
         job.show_log = true;
     }
     s.url = TextEdit::new("https://tidal.com/track/441821360");
+}
+
+/// A failed job whose log is long enough to be virtualized, with Details closed.
+pub fn queue_long_log(s: &mut App) {
+    queue(s);
+    let job = s.jobs.iter_mut().find(|j| j.id == 5).unwrap();
+    job.show_log = false;
+    job.log = (1..=40).map(|i| format!("CloakBrowser: {}% of 526 MB", i * 2)).collect();
+    job.log.push("Error: FLAC is not available for this track".into());
 }
 
 pub fn queue_actions(s: &mut App) {
@@ -868,7 +877,37 @@ pub fn settings_helper_overrides(s: &mut App) {
     settings(s);
     s.settings.helpers.ffmpeg_dir = Some(PathBuf::from("C:/Tools/FFmpeg/bin"));
     s.settings.helpers.browser_executable = Some(PathBuf::from("C:/Tools/CloakBrowser/chrome.exe"));
-    s.tools = Some(Tools { ffmpeg: Some("9.0".into()), browser: Some("Custom".into()) });
+    s.tools = Some(Tools { ffmpeg: Some("9.0".into()), ffmpeg_managed: None, browser: Some("Custom".into()) });
+}
+
+fn helper_build(version: &str, names: &[&str]) -> crate::helpers::Build {
+    crate::helpers::Build {
+        version: version.into(),
+        assets: names.iter().map(|name| crate::helpers::Asset {
+            name: (*name).into(),
+            url: format!("https://example.com/{name}"),
+            size: 1,
+            sha256: "0".repeat(64),
+        }).collect(),
+    }
+}
+
+/// Newer FFmpeg and CloakBrowser builds than the ones in `settings`.
+pub fn settings_helper_updates_latest() -> crate::helpers::Latest {
+    crate::helpers::Latest {
+        ffmpeg: Some(helper_build("9.1", &["ffmpeg-windows.zip", "ffprobe-windows.zip"])),
+        browser: Some(helper_build("159.0.8154.58.1", &["cloakbrowser-159.0.8154.58.1-windows-x64.zip"])),
+    }
+}
+
+pub fn settings_helper_updates(s: &mut App) {
+    settings(s);
+    s.helper_latest = Some(settings_helper_updates_latest());
+}
+
+pub fn settings_helper_updating(s: &mut App) {
+    settings_helper_updates(s);
+    s.helper_installs.insert(crate::helpers::Helper::Browser, 0.42);
 }
 
 pub fn flac_checker_empty(s: &mut App) {

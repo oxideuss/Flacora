@@ -1,0 +1,48 @@
+name: Bug report
+description: Something in Flacora or one of its extensions does not work.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Flacora version
+      description: Shown under the name in the sidebar.
+      placeholder: "1.0.9"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "Windows 11 x64, macOS 15 arm64, Ubuntu 24.04 x64"
+    validations:
+      required: true
+  - type: input
+    id: extension
+    attributes:
+      label: Extension and version
+      description: The downloader or resolver used, as shown on the job card and in Extensions.
+      placeholder: "Apollo 1.0.12"
+    validations:
+      required: true
+  - type: input
+    id: link
+    attributes:
+      label: Link
+      description: The track, album or playlist link you used, if any.
+      placeholder: "https://tidal.com/track/..."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Include the quality options you chose.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Job log
+      description: On the job card, open Details (>) and press Copy Log, then paste it here.
+      render: text
+    validations:
+      required: true

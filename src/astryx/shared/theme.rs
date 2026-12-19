@@ -53,6 +53,9 @@ pub struct Kit {
     pub danger_icon: Box<RuneKit>,
     /// Checkboxes: 4-point corners, filled with the accent while checked.
     pub checks: Box<RuneKit>,
+    /// Sliders: the unfilled track takes an off switch's color. Astryx layers share one
+    /// color, so Rune Kit's `layer_03` track vanished on layered surfaces such as a player bar.
+    pub sliders: Box<RuneKit>,
     toasts: [Box<RuneKit>; 4],
 }
 
@@ -128,6 +131,9 @@ fn build(preset: ThemePreset, dark: bool) -> Kit {
     checks.c.std_border = base.c.border_strong;
     checks.c.border_base = base.c.border_strong;
 
+    let mut sliders = Box::new(base.clone());
+    sliders.c.layer_03 = base.c.surface_base;
+
     let toasts = [base.c.success, base.c.warning, base.c.danger, base.c.info].map(|colors| {
         let mut k = base.clone();
         k.c.layer_01 = colors.bg;
@@ -156,6 +162,7 @@ fn build(preset: ThemePreset, dark: bool) -> Kit {
         danger_button,
         danger_icon,
         checks,
+        sliders,
         toasts,
     }
 }

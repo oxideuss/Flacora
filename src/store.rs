@@ -317,6 +317,9 @@ pub fn backup_corrupt(path: &Path) {
 pub struct Tools {
     /// FFmpeg version when both helper programs are available.
     pub ffmpeg: Option<String>,
+    /// Version of Flacora's own FFmpeg install when that is the one in use.
+    pub ffmpeg_managed: Option<String>,
+    /// Newest managed CloakBrowser version, or "Custom" for a chosen executable.
     pub browser: Option<String>,
 }
 
@@ -410,6 +413,10 @@ pub fn tools(paths: &Paths, helpers: &HelperPaths) -> Tools {
         Some(dir) => has_ffmpeg_pair(dir).then(|| dir.join(FFMPEG)),
         None => find_ffmpeg(&paths.root),
     };
+    let cache = paths.root.join("ffmpeg");
+    let ffmpeg_managed = ffmpeg_program.as_ref()
+        .and_then(|program| program.parent()?.strip_prefix(std::path::absolute(&cache).ok()?).ok()?.to_str()?.strip_prefix("ffmpeg-").map(str::to_owned))
+        .filter(|_| helpers.ffmpeg_dir.is_none());
     let ffmpeg = ffmpeg_program
         .and_then(|program| {
             let mut command = std::process::Command::new(program);
@@ -422,7 +429,7 @@ pub fn tools(paths: &Paths, helpers: &HelperPaths) -> Tools {
         Some(executable) => is_helper_executable(executable).then(|| "Custom".into()),
         None => installed_browser(&paths.browser()),
     };
-    Tools { ffmpeg, browser }
+    Tools { ffmpeg, ffmpeg_managed, browser }
 }
 
 fn find_ffmpeg(root: &Path) -> Option<PathBuf> {
@@ -437,16 +444,9 @@ fn find_ffmpeg(root: &Path) -> Option<PathBuf> {
             folders.push(dir);
         }
     }
-    let cache = root.join("ffmpeg");
-    if let Ok(entries) = fs::read_dir(&cache) {
-        let mut cached: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        cached.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-        folders.extend(cached);
-    }
+    // Same order as the extensions: PATH, then Flacora's installs, newest first.
+    folders.extend(crate::helpers::installed(&Paths { root: root.to_path_buf() }, crate::helpers::Helper::Ffmpeg)
+        .into_iter().map(|(_, dir)| dir));
     if let Some(dir) = folders.iter().find(|dir| has_ffmpeg_pair(dir)) {
         return std::path::absolute(dir.join(FFMPEG)).ok();
     }

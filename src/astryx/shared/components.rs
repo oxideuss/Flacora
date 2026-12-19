@@ -617,7 +617,7 @@ impl Slider {
         self
     }
     pub fn build(self, k: &Kit) -> El {
-        self.inner.build(k)
+        self.inner.build(&k.sliders)
     }
 }
 

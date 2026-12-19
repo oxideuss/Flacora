@@ -2,7 +2,8 @@
 
 use super::theme::{CONTROL_HEIGHT, FLACORA, Kit};
 use super::widgets::{self, card, section};
-use crate::app::{App, ConfirmAction, RESOLVER_KEY};
+use crate::app::{App, ConfirmAction, HelperAction, RESOLVER_KEY};
+use crate::helpers::Helper;
 use crate::extensions::Kind;
 use crate::icons;
 use crate::output::{Filename, Folders, Layout};
@@ -83,7 +84,10 @@ fn helpers_heading(s: &App, k: &Kit) -> El {
     if s.settings.helpers != store::HelperPaths::default() {
         actions = actions.child(reset_button(k, "Helpers", "reset-helpers", App::reset_helpers));
     }
-    actions = actions.child(widgets::icon_button(k, "refresh-tools", &icons::REFRESH_CW, "Refresh Helpers", |s: &mut App| s.refresh_tools()));
+    actions = actions.child(widgets::icon_button(k, "refresh-tools", &icons::REFRESH_CW, "Refresh Helpers", |s: &mut App| {
+        s.refresh_tools();
+        s.check_helpers(true);
+    }));
     row().w_full().center_y().justify_between().child(section(k, "Helpers", None)).child(actions)
 }
 
@@ -542,12 +546,14 @@ fn ffmpeg_row(s: &App, k: &Kit) -> El {
             Err(error) => s.error(format!("FFmpeg folder picker: {error}")),
         });
     });
-    let title = helper_title(k, "FFmpeg", status, glyph, color);
-    let title = match help {
+    let update = helper_update(s, k, Helper::Ffmpeg, version);
+    let (status, glyph, color, version) = update.status.unwrap_or((status.to_owned(), glyph, color, version.map(str::to_owned)));
+    let title = helper_title(k, "FFmpeg", &status, glyph, color);
+    let title = match help.filter(|_| update.control.is_none()) {
         Some(help) => setting_help(k, "setting-ffmpeg-help", &format!("FFmpeg, {status}"), title, help),
         None => title,
     };
-    setting_with_title("setting-ffmpeg", title, helper_detail(k, path, version), browse)
+    setting_with_title("setting-ffmpeg", title, helper_detail(k, path, version.as_deref()), helper_controls(update.control, browse))
 }
 
 fn browser_row(s: &App, k: &Kit) -> El {
@@ -576,12 +582,58 @@ fn browser_row(s: &App, k: &Kit) -> El {
             Err(error) => s.error(format!("CloakBrowser file picker: {error}")),
         });
     });
-    let title = helper_title(k, "CloakBrowser", status, glyph, color);
-    let title = match help {
+    let update = helper_update(s, k, Helper::Browser, version);
+    let (status, glyph, color, version) = update.status.unwrap_or((status.to_owned(), glyph, color, version.map(str::to_owned)));
+    let title = helper_title(k, "CloakBrowser", &status, glyph, color);
+    let title = match help.filter(|_| update.control.is_none()) {
         Some(help) => setting_help(k, "setting-browser-help", &format!("CloakBrowser, {status}"), title, help),
         None => title,
     };
-    setting_with_title("setting-browser", title, helper_detail(k, path, version), browse)
+    setting_with_title("setting-browser", title, helper_detail(k, path, version.as_deref()), helper_controls(update.control, browse))
+}
+
+struct HelperUpdate {
+    /// Status and version text replacing the row's own.
+    status: Option<(String, &'static Icon, Color, Option<String>)>,
+    control: Option<El>,
+}
+
+/// Install or update progress, or the button for a newer published build.
+fn helper_update(s: &App, k: &Kit, helper: Helper, installed: Option<&str>) -> HelperUpdate {
+    let id = match helper {
+        Helper::Ffmpeg => "ffmpeg",
+        Helper::Browser => "browser",
+    };
+    if let Some(progress) = s.helper_installs.get(&helper) {
+        let percent = (progress * 100.0).round() as u32;
+        let verb = if installed.is_some() { "Updating" } else { "Installing" };
+        let target = s.helper_latest.as_ref().and_then(|latest| latest.get(helper)).map(|build| build.version.clone());
+        let bar = crate::astryx::progress_bar(k, format!("helper-progress-{id}"), format!("{} {verb}", helper.name()), Some(*progress))
+            .w(FLACORA.settings.default_picker_width);
+        return HelperUpdate { status: Some((format!("{verb} {percent}%"), &icons::DOWNLOAD, k.c.text_muted, target)), control: Some(bar) };
+    }
+    let Some((action, build)) = s.helper_action(helper) else {
+        return HelperUpdate { status: None, control: None };
+    };
+    let (label, status, version) = match action {
+        HelperAction::Install => ("Install", None, format!("{} available", build.version)),
+        HelperAction::Update => (
+            "Update",
+            Some("Update Available"),
+            format!("{} → {}", installed.unwrap_or_default(), build.version),
+        ),
+    };
+    let accessible = format!("{label} {} {}", helper.name(), build.version);
+    let button = Button::new(label).icon(&icons::DOWNLOAD).variant(ButtonVariant::Outline).control_size(ControlSize::Regular)
+        .on_press(move |s: &mut App| s.install_helper(helper)).action().build(k)
+        .key(format!("{}-{id}", label.to_ascii_lowercase())).label(accessible);
+    let status = status.map(|status| (status.to_owned(), &icons::CLOUD_DOWNLOAD, k.c.info.fg, Some(version.clone())));
+    let status = status.or_else(|| (action == HelperAction::Install).then(|| ("Not Installed".to_owned(), &icons::DOWNLOAD, k.c.text_muted, Some(version))));
+    HelperUpdate { status, control: Some(button) }
+}
+
+fn helper_controls(update: Option<El>, browse: El) -> El {
+    row().gap(FLACORA.spacing.small).center_y().children(update).child(browse)
 }
 
 fn helper_browse(k: &Kit, key: &str, label: &str, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
