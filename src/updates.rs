@@ -10,7 +10,7 @@ const LATEST_RELEASE: &str = "https://api.github.com/repos/spotbye/Flacora/relea
 const RELEASE_PAGE: &str = "https://github.com/spotbye/Flacora/releases/tag";
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: Version,
     pub url: Url,

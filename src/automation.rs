@@ -4,7 +4,7 @@ use crate::{
     jobs::{Status, now},
 };
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
-use rune::{TextEdit, Tx};
+use crate::compat::{TextEdit, Tx};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -147,12 +147,17 @@ impl App {
         }
         if self.automation.active.is_empty()
             || !self.pending_writes.is_empty()
+            || self.is_finishing()
             || self.queue_saving
             || self.queue_error.is_some()
         {
             return None;
         }
         let active = std::mem::take(&mut self.automation.active);
+        // Tags or lyrics fetched from the Library are not a queue that has finished.
+        if !self.downloads().any(|job| active.contains(&job.id)) {
+            return None;
+        }
         let succeeded = self
             .jobs
             .iter()
@@ -248,6 +253,17 @@ mod tests {
         assert_eq!(app.take_completion(), None);
         app.jobs[0].status = Status::Cancelled;
         assert_eq!(app.take_completion(), Some((After::Close, false, false)));
+    }
+    #[test]
+    fn a_library_lookup_alone_does_not_run_the_after_queue_action() {
+        let mut app = crate::fixtures::app();
+        app.automation.after = After::Close;
+        crate::fixtures::job(&mut app, "lrclib", "https://tidal.com/track/1", Status::Running);
+        app.jobs[0].lookup_file = Some("C:/Music/Golden.flac".into());
+        assert_eq!(app.take_completion(), None);
+        app.jobs[0].status = Status::Done;
+        assert_eq!(app.take_completion(), None);
+        assert_eq!(app.automation.after, After::Close);
     }
     #[test]
     fn schedules_are_local_and_cannot_run_in_the_past() {

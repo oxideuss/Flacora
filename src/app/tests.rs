@@ -445,3 +445,98 @@ fn completed_downloads_can_queue_a_matching_web_tagger() {
         }
     }
 }
+
+#[test]
+fn lookups_stay_in_the_library_and_have_their_own_slots() {
+    let mut app = fixtures::app();
+    fixtures::library_lookups(&mut app);
+    fixtures::separate_files(&mut app);
+    app.page = super::Page::Library;
+    running(&mut app);
+    app.queue_paused = true;
+    for (index, id) in [(0, "lrclib"), (1, "lrclib"), (2, "musicbrainz"), (3, "musixmatch")] {
+        app.enqueue_lookup(index, id);
+    }
+    assert!(app.page == super::Page::Library);
+    assert_eq!(app.next_startable(), Some(1), "a full, paused download queue does not hold a lookup back");
+    app.jobs[1].status = Status::Running;
+    assert_eq!(app.next_startable(), Some(3), "one service gets one lookup at a time");
+    app.jobs[3].status = Status::Running;
+    assert_eq!(app.next_startable(), None, "both slots are taken");
+}
+
+#[test]
+fn a_finished_lookup_is_reported_once_and_its_failure_stays_on_the_row() {
+    let mut app = fixtures::app();
+    fixtures::library_lookups(&mut app);
+    fixtures::separate_files(&mut app);
+    app.enqueue_lookup(0, "lrclib");
+    app.enqueue_lookup(1, "lrclib");
+    app.jobs[0].status = Status::Done;
+    app.poll_lookups();
+    assert!(app.info.is_none() && app.notice.is_none(), "the result waits for the whole batch");
+    app.jobs[1].status = Status::Failed("Nothing found".into());
+    app.poll_lookups();
+    assert_eq!(app.notice.take().unwrap().message, "Lookup finished. 1 done, 1 failed");
+    app.poll_lookups();
+    assert!(app.notice.is_none());
+
+    assert!(app.entry_lookup(&app.history[0]).is_none(), "a finished lookup leaves the row");
+    let failed = app.entry_lookup(&app.history[1]).unwrap().id;
+    assert_eq!(app.jobs.len(), 1, "the finished lookup is dropped");
+    app.retry_lookup(failed);
+    assert_eq!(app.entry_lookup(&app.history[1]).unwrap().status, Status::Queued);
+    app.jobs[0].status = Status::Failed("Nothing found".into());
+    app.poll_lookups();
+    assert!(app.notice.take().unwrap().message.ends_with("Nothing found"), "a lone failure says why");
+    app.enqueue_lookup(1, "musixmatch");
+    app.jobs[1].status = Status::Done;
+    assert!(app.entry_lookup(&app.history[1]).is_none(), "another lyrics source replaces the failure");
+}
+
+#[test]
+fn finished_lookups_are_dropped_and_do_not_end_the_queue() {
+    let mut app = fixtures::app();
+    fixtures::library_lookups(&mut app);
+    fixtures::separate_files(&mut app);
+    for id in ["lrclib", "musixmatch"] {
+        app.enqueue_lookup(0, id);
+    }
+    app.jobs[0].status = Status::Failed("Nothing found".into());
+    app.jobs[1].status = Status::Done;
+    app.poll_lookups();
+    assert_eq!(app.jobs.len(), 2, "kept until reported");
+    app.poll_lookups();
+    assert!(app.jobs.is_empty(), "the failure goes with the lookup that replaced it");
+
+    app.enqueue_lookup(1, "lrclib");
+    app.jobs[0].status = Status::Failed("Nothing found".into());
+    app.poll_lookups();
+    app.poll_lookups();
+    assert_eq!(app.jobs.len(), 1, "a failure stays on its track");
+    app.clear_finished();
+    assert_eq!(app.jobs.len(), 1);
+}
+
+#[test]
+fn a_failed_direct_download_is_found_elsewhere_and_waits_for_a_choice() {
+    use crate::jobs::Alternative;
+    let mut app = fixtures::app();
+    app.settings.destination_services = vec!["tidal".into()];
+    let mut resolver = fixtures::installed("odesli");
+    resolver.manifest.hosts.push("deezer.com".into());
+    app.installed.retain(|item| item.manifest.id != "odesli");
+    app.installed.push(resolver);
+    let id = fixtures::job(&mut app, "apollo", "https://www.deezer.com/track/1", Status::Failed("No FLAC".into()));
+    let ways = app.alternatives(&app.jobs[0]);
+    assert_eq!(ways, [Alternative::Find("odesli".into(), "Odesli".into())]);
+    app.try_alternative(id, &ways[0]);
+    assert_eq!((&app.jobs[0].status, app.jobs[0].extension.manifest.id.as_str()), (&Status::Queued, "odesli"));
+
+    app.jobs[0].status = Status::Running;
+    app.jobs[0].handle = Some(JobHandle::detached());
+    app.job_event(id, JobEvent::Line(r#"@flacora {"event":"links","links":{"Deezer":"https://www.deezer.com/track/1","Tidal":"https://tidal.com/track/2"}}"#.into()));
+    app.job_event(id, JobEvent::Exit(Ok(0)));
+    let offered: Vec<_> = app.jobs[0].choices.iter().map(|choice| choice.service.key).collect();
+    assert_eq!((&app.jobs[0].status, offered), (&Status::Choosing, vec!["tidal"]), "the failed service is not offered again, and nothing is picked");
+}

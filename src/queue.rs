@@ -50,6 +50,8 @@ struct StoredJob {
     lyrics: crate::lyrics::Preferences,
     #[serde(default)]
     lyrics_outcome: Option<crate::lyrics::Outcome>,
+    #[serde(default)]
+    finishing: crate::finishing::Preferences,
     status: Status,
     title: Option<String>,
     artist: Option<String>,
@@ -128,6 +130,7 @@ fn snapshot(app: &App) -> Snapshot {
             control: job.control.clone(),
             output: job.output.clone(), layout: job.layout.clone(), auto_tag: job.auto_tag,
             lyrics: job.lyrics.clone(), lyrics_outcome: job.lyrics_outcome,
+            finishing: job.finishing.clone(),
             status: if job.cancelling { Status::Cancelled } else { job.status.clone() },
             title: job.title.clone(), artist: job.artist.clone(), album: job.album.clone(),
             quality: job.quality.clone(), cover: job.cover.clone(),
@@ -190,6 +193,7 @@ impl App {
             job.auto_tag = stored.auto_tag;
             job.lyrics = stored.lyrics;
             job.lyrics_outcome = stored.lyrics_outcome;
+            job.finishing = stored.finishing;
             job.status = if stored.status == Status::Running { Status::Interrupted } else { stored.status };
             if job.status == Status::Interrupted { crate::workflow::finish_attempt(&mut job, "interrupted", None); }
             job.title = stored.title; job.artist = stored.artist; job.album = stored.album;
@@ -218,16 +222,26 @@ impl App {
             self.jobs.push(job);
         }
         self.next_job = snapshot.next_id.max(self.jobs.iter().map(|job| job.id.saturating_add(1)).max().unwrap_or(1)).max(1);
-        let unfinished = self.jobs.iter().any(|job| !matches!(job.status, Status::Done | Status::Cancelled | Status::Failed(_)));
+        let unfinished = self.jobs.iter().any(|job| !job.is_lookup() && !matches!(job.status, Status::Done | Status::Cancelled | Status::Failed(_)));
         self.automation.start=snapshot.start;
         self.automation.after=snapshot.after;
         let auto=self.settings.resume_queue_on_start || snapshot.start.is_some();
         self.queue_paused = snapshot.paused || (unfinished && !auto);
-        if auto && !snapshot.paused {
-            for job in &mut self.jobs {
+        for job in &mut self.jobs {
+            if auto && (!snapshot.paused || job.is_lookup()) {
                 if job.status == Status::Interrupted && job.control.recovery.is_none() { job.status = Status::Queued; }
+            } else if job.is_lookup() && matches!(job.status, Status::Queued | Status::WaitingRetry) {
+                // The pause does not hold lookups back, so these wait for a retry instead.
+                job.status = Status::Interrupted;
             }
         }
+        // A failed lookup is shown on its track, so one whose track is gone has nowhere to appear.
+        if !self.history.is_empty() && self.jobs.iter().any(Job::is_lookup) {
+            let tracks: std::collections::HashSet<PathBuf> = self.history.iter()
+                .filter_map(|entry| std::path::absolute(entry.flac_file()?).ok()).collect();
+            self.jobs.retain(|job| job.control.recovery.is_some() || job.lookup_file.as_ref().is_none_or(|file| tracks.contains(file)));
+        }
+        self.restore_finishing();
         if loaded.recovered_backup { self.warn("Recovered the queue from its last-good backup."); }
         let recover: Vec<u64> = self.jobs.iter().filter(|job| job.status != Status::Cancelled && job.control.recovery.is_some()
             && (job.status == Status::Interrupted || job.status == Status::Done
@@ -354,6 +368,29 @@ mod tests {
         assert_eq!(restored.jobs[0].status, Status::Queued);
         assert_eq!(restored.jobs[1].status, Status::Cancelled);
         assert!(!restored.queue_paused);
+    }
+
+    #[test]
+    fn restored_lookups_wait_for_a_retry_without_pausing_downloads() {
+        for resume in [false, true] {
+            let temp = tempfile::tempdir().unwrap(); let paths = Paths { root: temp.path().into() };
+            let mut app = crate::fixtures::app();
+            crate::fixtures::job(&mut app, "lrclib", "https://tidal.com/track/1", Status::Queued);
+            app.jobs[0].lookup_file = Some("C:/Music/Golden.flac".into());
+            save(&paths, &serde_json::to_vec(&snapshot(&app)).unwrap()).unwrap();
+            let mut restored = crate::fixtures::app(); restored.paths = paths.clone();
+            restored.history[0].files = vec!["C:/Music/Golden.flac".into()];
+            restored.settings.resume_queue_on_start = resume;
+            restored.restore_queue(load(&paths).unwrap());
+            assert_eq!(restored.jobs[0].status, if resume { Status::Queued } else { Status::Interrupted });
+            assert!(!restored.queue_paused);
+
+            drop(restored);
+            let mut without_track = crate::fixtures::app(); without_track.paths = paths.clone();
+            without_track.history[0].files = vec!["C:/Music/Other.flac".into()];
+            without_track.restore_queue(load(&paths).unwrap());
+            assert!(without_track.jobs.is_empty(), "a lookup whose track left the Library is dropped");
+        }
     }
 
     #[test]

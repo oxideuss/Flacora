@@ -1,131 +1,114 @@
+//! Queue tools: a scheduled start, what happens after the queue, the speed limit, batch
+//! summaries and the low-space warning.
+
 use super::*;
-use crate::astryx::Divider;
 use crate::automation::{After, local_time};
 use std::collections::BTreeSet;
 
-pub(super) fn panel(s: &App, k: &Kit) -> El {
-    let plan = &s.automation;
-    let mut items = col().w_full().gap(FLACORA.spacing.row);
-    let line = |title: &str| {
-        row()
-            .w_full()
-            .center_y()
-            .gap(FLACORA.spacing.inline)
-            .flex_wrap()
-            .child(
-                text(title.to_owned())
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_strong)
-                    .grow(1.),
-            )
-    };
-    if plan.open {
-        let field = TextInput::new(&plan.date)
-            .label("Local start time")
-            .placeholder("YYYY-MM-DD HH:MM")
-            .width(Some(FLACORA.settings.layout_picker_width))
-            .on_edit(|s: &mut App| &mut s.automation.date)
-            .on_submit(|s: &mut App, _| s.schedule())
-            .build(k)
-            .key("schedule-time");
-        items = items.child(
-            line("Start queue at local time")
-                .child(field)
-                .child(widgets::button(
-                    k,
-                    "set-schedule",
-                    "Schedule",
-                    Some(&icons::CLOCK),
-                    ButtonVariant::Outline,
-                    App::schedule,
-                )),
-        );
-        let after = widgets::segmented(
-            k,
-            "queue-after",
-            SegmentedControl::new(
-                &["Nothing", "Notify", "Open Folder", "Close App"],
-                Some(plan.after as usize),
-            )
-            .label("After this queue")
-            .on_pick(|s: &mut App, i, _| {
-                s.automation.after =
-                    [After::Nothing, After::Notify, After::Folder, After::Close][i];
-                s.checkpoint_queue();
-            }),
-        );
-        items = items.child(line("After this queue").child(after));
-        let rates = [0, 256, 512, 1024, 2048, 5120];
-        let speed = widgets::segmented(
-            k,
-            "speed-limit",
-            SegmentedControl::new(
-                &["Off", "256", "512", "1024", "2048", "5120"],
-                rates.iter().position(|v| *v == s.settings.speed_limit),
-            )
-            .label("Speed per transfer in KiB per second")
-            .on_pick(move |s: &mut App, i, _| {
-                s.settings.speed_limit = rates[i];
-                s.save_settings();
-            }),
-        );
-        items=items.child(line("Speed per transfer (KiB/s)").child(speed))
-            .child(text("Limits apply to new transfers in supported extensions. Keep Flacora open for scheduled starts.").font(k.ty.small).color(k.c.text_muted).wrap());
-        let batches: BTreeSet<_> = s
-            .jobs
-            .iter()
-            .filter(|j| j.lookup_file.is_none())
-            .map(|j| j.batch_id)
-            .collect();
-        if !batches.is_empty() {
-            items = items.child(Divider::horizontal().build(k)).child(
-                line("Queue summary").child(
-                    text(s.batch_summary(None).describe())
-                        .font(k.ty.small)
-                        .color(k.c.text_base),
-                ),
-            );
-            for batch in batches
-                .iter()
-                .rev()
-                .filter(|id| s.jobs.iter().filter(|j| j.batch_id == **id).count() > 1)
-                .take(3)
-            {
-                items = items.child(
-                    line(&format!("Batch {batch}")).child(
-                        text(s.batch_summary(Some(*batch)).describe())
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
-                    ),
-                );
+pub(super) fn panel(s: &mut App, ui: &mut Ui<'_>) {
+    let p = pal();
+    let open = s.automation.open;
+    let start = s.automation.start;
+    let low_space = s.automation.low_space;
+    let mut schedule = false;
+    let mut start_now = false;
+    ui.key("queue-tools", |ui| {
+        ui.column().w_fill().gap(8).children(|ui| {
+            if open || start.is_some() {
+                kit::section_label(ui, "Schedule & Automation");
             }
-        }
+            group(ui, |ui| {
+                let mut first = true;
+                let mut gap = |ui: &mut Ui<'_>| {
+                    if !std::mem::take(&mut first) {
+                        kit::separator(ui);
+                    }
+                };
+                if open {
+                    gap(ui);
+                    kit::group_row(ui, |ui| {
+                        kit::row_text(ui, "Start Queue at Local Time", Some("YYYY-MM-DD HH:MM. Keep Flacora open until then."));
+                        ui.column().w(170).children(|ui| {
+                            let field = kit::text_field(ui, "schedule-time", &mut s.automation.date, "YYYY-MM-DD HH:MM", Some(icons::CLOCK));
+                            if field.submitted() {
+                                schedule = true;
+                            }
+                        });
+                        if kit::button(ui, "set-schedule", "Schedule", Some(icons::CLOCK), Variant::Outline).clicked() {
+                            schedule = true;
+                        }
+                    });
+                    gap(ui);
+                    kit::group_row(ui, |ui| {
+                        kit::row_text(ui, "After This Queue", None);
+                        let mut after = s.automation.after;
+                        let items = [(After::Nothing, "Nothing"), (After::Notify, "Notify"), (After::Folder, "Open Folder"), (After::Close, "Close App")];
+                        if kit::tabs(ui, "queue-after", "After This Queue", &mut after, &items) {
+                            s.automation.after = after;
+                            s.checkpoint_queue();
+                        }
+                    });
+                    gap(ui);
+                    kit::group_row(ui, |ui| {
+                        kit::row_text(
+                            ui,
+                            "Speed per Transfer (KiB/s)",
+                            Some("For new transfers in supported extensions."),
+                        );
+                        let mut rate = s.settings.speed_limit;
+                        let items = [(0, "Off"), (256, "256"), (512, "512"), (1024, "1024"), (2048, "2048"), (5120, "5120")];
+                        if kit::tabs(ui, "speed-limit", "Speed per Transfer", &mut rate, &items) {
+                            s.settings.speed_limit = rate;
+                            s.save_settings();
+                        }
+                    });
+                    let batches: BTreeSet<u64> = s.downloads().map(|j| j.batch_id).collect();
+                    if !batches.is_empty() {
+                        gap(ui);
+                        kit::group_row(ui, |ui| {
+                            kit::row_text(ui, "Queue Summary", None);
+                            ui.text(s.batch_summary(None).describe()).text_sm().tabular_nums(true).text_color(p.text);
+                        });
+                        for batch in batches.iter().rev().filter(|id| s.jobs.iter().filter(|j| j.batch_id == **id).count() > 1).take(3) {
+                            gap(ui);
+                            kit::group_row(ui, |ui| {
+                                kit::row_text(ui, &format!("Batch {batch}"), None);
+                                ui.text(s.batch_summary(Some(*batch)).describe()).text_sm().tabular_nums(true).text_color(p.text_muted);
+                            });
+                        }
+                    }
+                }
+                if let Some(time) = start {
+                    gap(ui);
+                    ui.key("scheduled", |ui| {
+                        kit::group_row(ui, |ui| {
+                            kit::icon(ui, icons::CLOCK, 16.0, p.accent);
+                            kit::row_text(ui, &format!("Scheduled for {}", local_time(time)), None);
+                            if kit::button(ui, "start-now", "Start Now", Some(icons::PLAY), Variant::Outline).clicked() {
+                                start_now = true;
+                            }
+                        });
+                    });
+                }
+                if let Some(bytes) = low_space {
+                    gap(ui);
+                    ui.key("low-space", |ui| {
+                        kit::group_row(ui, |ui| {
+                            kit::icon(ui, icons::HARD_DRIVE, 16.0, p.warning);
+                            ui.text(format!("Low Disk Space · {:.0} MiB Available in the Download Folder", bytes as f64 / 1048576.))
+                                .w_fill()
+                                .font_medium()
+                                .text_color(p.warning);
+                        });
+                    });
+                }
+            });
+        });
+    });
+    if schedule {
+        s.schedule();
     }
-    if let Some(time) = plan.start {
-        items = items.child(
-            line(&format!("Scheduled for {}", local_time(time)))
-                .key("scheduled")
-                .child(widgets::button(
-                    k,
-                    "start-now",
-                    "Start Now",
-                    Some(&icons::PLAY),
-                    ButtonVariant::Outline,
-                    App::start_now,
-                )),
-        );
+    if start_now {
+        s.start_now();
     }
-    if let Some(bytes) = plan.low_space {
-        items = items.child(
-            text(format!(
-                "Low disk space · {:.0} MiB available in the download folder",
-                bytes as f64 / 1048576.
-            ))
-            .key("low-space")
-            .font(k.ty.small_medium)
-            .color(k.c.warning.fg)
-            .wrap(),
-        );
-    }
-    card(k, "queue-tools", items)
 }

@@ -1,113 +1,59 @@
-//! Local FLAC playback. The system player is still available for other formats.
+//! Local FLAC playback through the system's default audio output.
 use crate::app::App;
-use rune::{ByteStream, MediaSource, MediaStream, Player, PlayerState, Tx};
-use std::{
-    fs::File,
-    io::{self, Read, Seek, SeekFrom},
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use crate::compat::Tx;
+use std::{fs::File, io::BufReader, path::Path, time::Duration};
 
-/// Metadata size above which a FLAC is played without its cover art and other blocks.
-/// Windows Media Foundation refuses FLAC files with several MB of metadata in front of
-/// the audio (large embedded artwork) as an unsupported format.
-const MAX_PLAYBACK_METADATA: u64 = 1 << 20;
-
-/// A FLAC file seen as STREAMINFO and SEEKTABLE followed by its audio frames.
-/// Seek points are relative to the first frame, so they stay valid.
-struct TrimmedFlac {
-    header: Vec<u8>,
-    file: Mutex<File>,
-    audio_start: u64,
-    audio_len: u64,
+/// An open audio output playing one file.
+pub struct Audio {
+    // Dropping the stream stops the sound, so it lives as long as the sink.
+    _stream: rodio::OutputStream,
+    sink: rodio::Sink,
+    duration: Option<f64>,
+    file: String,
 }
 
-impl TrimmedFlac {
-    /// `None` when the file's metadata is small enough to play the file directly.
-    fn open(path: &Path) -> io::Result<Option<TrimmedFlac>> {
-        let mut file = File::open(path)?;
-        let mut magic = [0u8; 10];
-        file.read_exact(&mut magic[..4])?;
-        let mut start = 0;
-        if &magic[..3] == b"ID3" {
-            file.read_exact(&mut magic[4..])?;
-            let size = magic[6..10].iter().fold(0u64, |n, b| (n << 7) | u64::from(b & 0x7f));
-            start = 10 + size;
-            file.seek(SeekFrom::Start(start))?;
-            file.read_exact(&mut magic[..4])?;
-        }
-        if &magic[..4] != b"fLaC" {
-            return Ok(None);
-        }
-        let mut kept = Vec::new();
-        loop {
-            let mut head = [0u8; 4];
-            file.read_exact(&mut head)?;
-            let kind = head[0] & 0x7f;
-            let size = u64::from(u32::from_be_bytes([0, head[1], head[2], head[3]]));
-            if matches!(kind, 0 | 3) {
-                let mut body = vec![0; size as usize];
-                file.read_exact(&mut body)?;
-                kept.push((kind, body));
-            } else {
-                file.seek(SeekFrom::Current(size as i64))?;
-            }
-            if head[0] & 0x80 != 0 {
-                break;
-            }
-        }
-        let audio_start = file.stream_position()?;
-        if audio_start - start <= MAX_PLAYBACK_METADATA || kept.first().is_none_or(|(kind, _)| *kind != 0) {
-            return Ok(None);
-        }
-        let mut header = b"fLaC".to_vec();
-        let last = kept.len() - 1;
-        for (i, (kind, body)) in kept.into_iter().enumerate() {
-            header.push(kind | if i == last { 0x80 } else { 0 });
-            header.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
-            header.extend_from_slice(&body);
-        }
-        let audio_len = file.metadata()?.len().saturating_sub(audio_start);
-        Ok(Some(TrimmedFlac { header, file: Mutex::new(file), audio_start, audio_len }))
+impl Audio {
+    fn open(file: &str) -> Result<Audio, String> {
+        let stream = rodio::OutputStreamBuilder::open_default_stream().map_err(|e| e.to_string())?;
+        let decoder = Self::decoder(file)?;
+        let duration = rodio::Source::total_duration(&decoder).map(|d| d.as_secs_f64());
+        let sink = rodio::Sink::connect_new(stream.mixer());
+        sink.append(decoder);
+        Ok(Audio { _stream: stream, sink, duration, file: file.to_owned() })
     }
-}
-
-impl ByteStream for TrimmedFlac {
-    fn len(&self) -> u64 {
-        self.header.len() as u64 + self.audio_len
+    /// A decoder that knows the file's length, so it can seek backwards as well as forwards.
+    fn decoder(file: &str) -> Result<rodio::Decoder<BufReader<File>>, String> {
+        rodio::Decoder::try_from(File::open(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
     }
-
-    fn mime(&self) -> &str {
-        "audio/flac"
+    fn play(&self) {
+        self.sink.play();
     }
-
-    fn ext(&self) -> &str {
-        "flac"
+    fn pause(&self) {
+        self.sink.pause();
     }
-
-    fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
-        let header = self.header.len() as u64;
-        if offset < header {
-            let from = &self.header[offset as usize..];
-            let n = from.len().min(dst.len());
-            dst[..n].copy_from_slice(&from[..n]);
-            return Ok(n);
+    fn seek(&self, seconds: f64) {
+        let at = Duration::from_secs_f64(seconds.max(0.0));
+        if self.sink.try_seek(at).is_ok() {
+            return;
         }
-        let offset = offset - header;
-        if offset >= self.audio_len {
-            return Ok(0);
+        // A decoder that cannot go back starts the file again and seeks forward from its start.
+        let paused = self.sink.is_paused();
+        let Ok(decoder) = Self::decoder(&self.file) else { return };
+        self.sink.clear();
+        self.sink.append(decoder);
+        let _ = self.sink.try_seek(at);
+        if !paused {
+            self.sink.play();
         }
-        let n = dst.len().min((self.audio_len - offset) as usize);
-        let mut file = self.file.lock().map_err(|_| io::Error::other("FLAC reader lock poisoned"))?;
-        file.seek(SeekFrom::Start(self.audio_start + offset))?;
-        file.read(&mut dst[..n])
     }
-}
-
-fn playback_source(file: &str) -> MediaSource {
-    match TrimmedFlac::open(Path::new(file)) {
-        Ok(Some(trimmed)) => MediaSource::Stream(MediaStream::new(Arc::new(trimmed))),
-        _ => MediaSource::File(file.into()),
+    fn set_volume(&self, volume: f32) {
+        self.sink.set_volume(volume);
+    }
+    fn time(&self) -> f64 {
+        self.sink.get_pos().as_secs_f64()
+    }
+    fn ended(&self) -> bool {
+        self.sink.empty()
     }
 }
 
@@ -119,7 +65,9 @@ pub struct Playback {
     pub position: f32,
     pub duration: f32,
     pub playing: bool,
-    audio: Option<Player>,
+    /// What the full player shows beside the cover.
+    pub lyrics: Option<crate::lyrics::Lyrics>,
+    audio: Option<Audio>,
 }
 impl Drop for Playback {
     fn drop(&mut self) {
@@ -158,19 +106,33 @@ impl App {
             position: 0.,
             duration: entry.map_or(0., |e| e.audio.duration_ms as f32 / 1000.),
             playing: true,
+            lyrics: crate::lyrics::for_track(Path::new(file)),
             audio: None,
         };
         if self.link.is_some() {
-            let audio = Player::audio(playback_source(file));
-            if let Some(waker) = self.waker.clone() {
-                audio.set_waker(waker);
+            match Audio::open(file) {
+                Ok(audio) => {
+                    audio.set_volume(self.settings.volume);
+                    audio.play();
+                    p.audio = Some(audio);
+                }
+                Err(error) => {
+                    self.error(format!("Playback failed: {error}"));
+                    return;
+                }
             }
-            audio.set_volume(self.volume);
-            audio.play();
-            p.audio = Some(audio);
         }
         self.player = Some(p);
     }
+    /// New lyrics for `file` show in the player at once when it is playing that track.
+    pub fn reload_player_lyrics(&mut self, file: &Path) {
+        let Some(player) = &mut self.player else { return };
+        let same = |path: &Path| std::path::absolute(path).ok();
+        if same(Path::new(&player.file)).is_some() && same(Path::new(&player.file)) == same(file) {
+            player.lyrics = crate::lyrics::for_track(Path::new(&player.file));
+        }
+    }
+
     pub fn toggle_playback(&mut self) {
         if let Some(p) = self.player.as_mut() {
             p.playing = !p.playing;
@@ -192,24 +154,37 @@ impl App {
         }
     }
     pub fn change_volume(&mut self, value: f32) {
-        self.volume = value.clamp(0., 1.);
+        self.settings.volume = value.clamp(0., 1.);
+        self.volume_unsaved = true;
         if let Some(audio) = self.player.as_ref().and_then(|p| p.audio.as_ref()) {
-            audio.set_volume(self.volume);
+            audio.set_volume(self.settings.volume);
         }
+    }
+    /// The tracks the player steps through: the Library as it is listed, without missing files.
+    pub fn playback_queue(&self) -> Vec<&crate::library::Entry> {
+        self.filtered_history()
+            .into_iter()
+            .filter(|(_, e)| !self.entry_is_missing(e) && e.flac_file().is_some())
+            .map(|(_, e)| e)
+            .collect()
     }
     pub fn playback_neighbor(&self, step: isize) -> Option<String> {
         let active = &self.player.as_ref()?.file;
-        let files: Vec<_> = self
-            .filtered_history()
-            .into_iter()
-            .filter(|(_, e)| !self.entry_is_missing(e))
-            .filter_map(|(_, e)| e.flac_file())
-            .collect();
+        let files: Vec<_> = self.playback_queue().into_iter().filter_map(|e| e.flac_file()).collect();
         let index = files
             .iter()
             .position(|p| *p == active)?
             .checked_add_signed(step)?;
         files.get(index).map(|p| p.to_string())
+    }
+    /// A track played to its end: the next one in the queue starts, or the player stops there.
+    pub fn track_ended(&mut self) {
+        let Some(p) = &mut self.player else { return };
+        p.playing = false;
+        p.position = p.duration;
+        if let Some(next) = self.playback_neighbor(1) {
+            self.play_file(&next);
+        }
     }
     pub fn poll_player(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let Some(p) = &mut self.player else {
@@ -218,27 +193,18 @@ impl App {
         let Some(audio) = &p.audio else {
             return false;
         };
-        match audio.state() {
-            PlayerState::Failed(reason) => {
-                self.player = None;
-                self.error(format!("Playback failed: {reason}"));
-                return true;
-            }
-            PlayerState::Ended if p.playing => {
-                p.playing = false;
-                p.position = p.duration;
-                return true;
-            }
-            _ => {}
+        if p.playing && audio.ended() {
+            self.track_ended();
+            return true;
         }
         if p.playing {
             tx.wake_at(clock + 0.2);
         }
         let previous = (p.position, p.duration);
-        if let Some(d) = audio.duration().filter(|d| d.is_finite() && *d > 0.) {
+        if let Some(d) = audio.duration.filter(|d| d.is_finite() && *d > 0.) {
             p.duration = d as f32;
         }
-        if p.playing && !audio.is_seeking() {
+        if p.playing {
             p.position = ((audio.time() * 5.).floor() as f32 / 5.).clamp(0., p.duration);
         }
         previous != (p.position, p.duration)
@@ -247,53 +213,53 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Audio;
 
-    fn block(kind: u8, last: bool, body: &[u8]) -> Vec<u8> {
-        let mut out = vec![kind | if last { 0x80 } else { 0 }];
-        out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
-        out.extend_from_slice(body);
-        out
-    }
-
-    fn read_all(stream: &TrimmedFlac) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut buffer = [0u8; 7];
-        loop {
-            let n = stream.read_at(out.len() as u64, &mut buffer).unwrap();
-            if n == 0 {
-                return out;
-            }
-            out.extend_from_slice(&buffer[..n]);
-        }
-    }
-
+    /// Rune's system player refused files with this much before their audio.
     #[test]
-    fn large_cover_art_is_left_out_of_the_played_stream() {
-        let dir = tempfile::tempdir().unwrap();
-        let (info, seek, audio) = ([1u8; 34], [2u8; 18], b"\xff\xf8audio frames".to_vec());
-        let mut file = b"fLaC".to_vec();
-        file.extend(block(0, false, &info));
-        file.extend(block(3, false, &seek));
-        file.extend(block(4, false, b"tags"));
-        file.extend(block(6, true, &vec![9u8; (MAX_PLAYBACK_METADATA + 1) as usize]));
-        file.extend(&audio);
-        let big = dir.path().join("big.flac");
-        std::fs::write(&big, &file).unwrap();
+    fn a_large_cover_changes_nothing_in_what_plays() {
+        use rodio::Source;
+        let folder = tempfile::tempdir().unwrap();
+        let [plain, large] = ["plain.flac", "large.flac"].map(|name| folder.path().join(name));
+        for file in [&plain, &large] {
+            std::fs::write(file, include_bytes!("fixtures/tone-1s.flac")).unwrap();
+        }
+        let mut tag = metaflac::Tag::read_from_path(&large).unwrap();
+        tag.add_picture("image/png", metaflac::block::PictureType::CoverFront, vec![9; 4 << 20]);
+        tag.save().unwrap();
+        assert!(std::fs::metadata(&large).unwrap().len() > 4 << 20);
 
-        let stream = TrimmedFlac::open(&big).unwrap().expect("metadata over the limit");
-        let mut expected = b"fLaC".to_vec();
-        expected.extend(block(0, false, &info));
-        expected.extend(block(3, true, &seek));
-        expected.extend(&audio);
-        assert_eq!(stream.len(), expected.len() as u64);
-        assert_eq!(read_all(&stream), expected);
+        let open = |file: &std::path::Path| Audio::decoder(file.to_str().unwrap()).unwrap();
+        let samples: Vec<f32> = open(&large).collect();
+        assert!(samples.iter().any(|sample| sample.abs() > 0.01));
+        assert_eq!(samples, open(&plain).collect::<Vec<f32>>());
+        assert_eq!(open(&large).total_duration(), open(&plain).total_duration());
+        let mut half = open(&large);
+        half.try_seek(std::time::Duration::from_millis(500)).unwrap();
+        let left = half.count() as f32 / samples.len() as f32;
+        assert!((left - 0.5).abs() < 0.05, "{left} of the track is left after seeking to its middle");
+    }
 
-        let mut small = b"fLaC".to_vec();
-        small.extend(block(0, false, &info));
-        small.extend(block(6, true, &[9u8; 1000]));
-        small.extend(&audio);
-        std::fs::write(dir.path().join("small.flac"), small).unwrap();
-        assert!(TrimmedFlac::open(&dir.path().join("small.flac")).unwrap().is_none());
+    /// Needs a sound device and a FLAC: `FLACORA_TEST_FLAC=<file> cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn seeking_back_moves_the_audio() {
+        let file = std::env::var("FLACORA_TEST_FLAC").expect("FLACORA_TEST_FLAC names a FLAC file");
+        let audio = Audio::open(&file).unwrap();
+        audio.set_volume(0.0);
+        audio.play();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        audio.seek(30.0);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(audio.time() > 29.0, "forward: {}", audio.time());
+        audio.seek(5.0);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!((audio.time() - 5.0).abs() < 1.0, "while playing, back: {}", audio.time());
+        audio.pause();
+        audio.seek(12.0);
+        audio.seek(2.0);
+        audio.play();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!((audio.time() - 2.0).abs() < 1.0, "while paused, back: {}", audio.time());
     }
 }

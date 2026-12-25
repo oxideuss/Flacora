@@ -17,21 +17,21 @@ pub const EXTENSIONS: &[&str] = &["flac"];
 
 pub fn verify_complete(path: &Path) -> Result<Report, String> {
     let fft = FftPlanner::new().plan_fft_forward(WINDOW);
-    check(path, fft, false, &AtomicBool::new(false))
+    check(path, fft, None, &AtomicBool::new(false))
 }
 
 impl Report {
     pub fn summary(&self)->String{
-        let mut notes=vec![if self.md5_verified {"Audio checksum verified".to_owned()}else{"Decoded successfully · no stored MD5".to_owned()}];
-        if let Some(bits)=self.padded_from {notes.push(format!("Samples use {bits} bits or fewer"));}
-        if let Some(hz)=self.cutoff_hz {notes.push(format!("Sharp cutoff near {:.1} kHz",f64::from(hz)/1000.));}
-        if self.padded_from.is_some() || self.cutoff_hz.is_some(){notes.push("Source clues are inconclusive".into());}
+        let mut notes=vec![if self.md5_verified {"Audio Checksum Verified".to_owned()}else{"Decoded Successfully · No Stored MD5".to_owned()}];
+        if let Some(bits)=self.padded_from {notes.push(format!("Samples Use {bits} Bits or Fewer"));}
+        if let Some(hz)=self.cutoff_hz {notes.push(format!("Sharp Cutoff Near {:.1} kHz",f64::from(hz)/1000.));}
+        if self.padded_from.is_some() || self.cutoff_hz.is_some(){notes.push("Source Clues Are Inconclusive".into());}
         notes.join(" · ")
     }
 }
 mod spectrogram;
 use spectrogram::Capture;
-pub use spectrogram::{SPECTROGRAM_BANDS, SPECTROGRAM_FLOOR_DB, Spectrogram};
+pub use spectrogram::{Analysis, HIGHEST_DB, LOWEST_DB, Look, Palette, Preferences, SPECTROGRAM_BANDS, Spectrogram, WINDOW_SIZES, WindowFunction};
 
 #[derive(Clone, Debug)]
 pub struct Report {
@@ -53,6 +53,12 @@ pub struct Entry {
 pub struct Checker {
     pub entries: Vec<Entry>,
     pub detail: Option<Detail>,
+    /// How spectrograms are computed and coloured, for every file. Kept in the app's settings.
+    pub analysis: Analysis,
+    pub look: Look,
+    pub options_open: bool,
+    /// The spectrogram of a single file being computed again with other settings.
+    redraw: Option<Worker<Result<Report, String>>>,
     batch: Option<Worker<(usize, Result<Report, String>)>>,
 }
 
@@ -74,11 +80,21 @@ impl<T> Drop for Worker<T> {
 }
 
 impl Checker {
+    /// Leaves a check running that never reports, for a scene.
+    pub fn hold_batch(&mut self) {
+        let (send, results) = std::sync::mpsc::channel();
+        std::mem::forget(send);
+        if let Some(last) = self.entries.last_mut() {
+            last.result = None;
+        }
+        self.batch = Some(Worker { results, cancelled: Arc::default() });
+    }
+
     pub fn running(&self) -> bool {
         self.batch.is_some()
     }
 
-    pub fn start(&mut self, paths: Vec<PathBuf>, waker: Option<rune::Waker>) -> Result<(), String> {
+    pub fn start(&mut self, paths: Vec<PathBuf>, waker: Option<crate::compat::Waker>) -> Result<(), String> {
         if self.running() {
             return Err("Finish or cancel the current check before choosing new files.".into());
         }
@@ -92,7 +108,7 @@ impl Checker {
             return Err("Choose one or more FLAC files.".into());
         }
         let paths: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
-        let draw = entries.len() == 1;
+        let draw = (entries.len() == 1).then_some(self.analysis);
         let (send, results) = channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();
@@ -114,19 +130,44 @@ impl Checker {
         }).map_err(|error| format!("Could not start Verifier: {error}"))?;
         self.entries = entries;
         self.detail = None;
+        self.redraw = None;
         self.batch = Some(Worker { results, cancelled });
         Ok(())
     }
 
-    pub fn open_detail(&mut self, index: usize, waker: Option<rune::Waker>) {
+    pub fn open_detail(&mut self, index: usize, waker: Option<crate::compat::Waker>) {
         let Some(entry) = self.entries.get(index) else { return };
         let Some(result) = &entry.result else { return };
         let mut detail = Detail { index, report: None, worker: None };
         match result {
-            Ok(report) if report.spectrogram.is_none() => detail.start(entry.path.clone(), waker),
+            Ok(report) if report.spectrogram.is_none() => detail.start(entry.path.clone(), self.analysis, waker),
             result => detail.report = Some(result.clone()),
         }
         self.detail = Some(detail);
+    }
+
+    /// Computes the spectrogram on screen with other settings. The old one stays until the new
+    /// one is ready.
+    pub fn set_analysis(&mut self, analysis: Analysis, waker: Option<crate::compat::Waker>) {
+        if self.analysis == analysis {
+            return;
+        }
+        self.analysis = analysis;
+        if let Some(detail) = &mut self.detail {
+            if let Some(entry) = self.entries.get(detail.index) {
+                detail.start(entry.path.clone(), analysis, waker);
+            }
+        } else if let [Entry { path, result: Some(Ok(_)) }] = self.entries.as_mut_slice() {
+            match spawn_spectrogram(path.clone(), analysis, waker) {
+                Ok(worker) => self.redraw = Some(worker),
+                Err(error) => self.entries[0].result = Some(Err(error)),
+            }
+        }
+    }
+
+    /// Whether the spectrogram on screen is about to be replaced.
+    pub fn redrawing(&self) -> bool {
+        self.redraw.is_some() || self.detail.as_ref().is_some_and(|detail| detail.worker.is_some())
     }
 
     pub fn cancel(&mut self) {
@@ -136,6 +177,7 @@ impl Checker {
 
     pub fn clear(&mut self) {
         self.batch = None;
+        self.redraw = None;
         self.entries.clear();
         self.detail = None;
     }
@@ -143,7 +185,12 @@ impl Checker {
     pub fn poll(&mut self) -> bool {
         let batch_changed = self.poll_batch();
         let detail_changed = self.detail.as_mut().is_some_and(Detail::poll);
-        batch_changed || detail_changed
+        let redrawn = finished(&mut self.redraw);
+        let redraw_changed = redrawn.is_some();
+        if let (Some(result), Some(entry)) = (redrawn, self.entries.first_mut()) {
+            entry.result = Some(result);
+        }
+        batch_changed || detail_changed || redraw_changed
     }
 
     fn poll_batch(&mut self) -> bool {
@@ -166,44 +213,57 @@ impl Checker {
 }
 
 impl Detail {
-    fn start(&mut self, path: PathBuf, waker: Option<rune::Waker>) {
-        let (send, results) = channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = cancelled.clone();
-        let spawn = thread::Builder::new().name("flac-spectrogram".into()).spawn(move || {
-            let fft = FftPlanner::new().plan_fft_forward(WINDOW);
-            let result = check(&path, fft, true, &worker_cancelled);
-            if send.send(result).is_ok() && let Some(waker) = waker { waker(); }
-        });
-        match spawn {
-            Ok(_) => self.worker = Some(Worker { results, cancelled }),
-            Err(error) => self.report = Some(Err(format!("Could not start the spectrogram: {error}"))),
+    fn start(&mut self, path: PathBuf, analysis: Analysis, waker: Option<crate::compat::Waker>) {
+        match spawn_spectrogram(path, analysis, waker) {
+            Ok(worker) => self.worker = Some(worker),
+            Err(error) => self.report = Some(Err(error)),
         }
     }
 
     fn poll(&mut self) -> bool {
-        let Some(worker) = &self.worker else { return false };
-        self.report = Some(match worker.results.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err("The spectrogram could not be generated.".into()),
-        });
-        self.worker = None;
-        true
+        let result = finished(&mut self.worker);
+        let changed = result.is_some();
+        if changed {
+            self.report = result;
+        }
+        changed
     }
 }
 
-fn check(path: &Path, fft: Arc<dyn Fft<f32>>, draw: bool, cancelled: &AtomicBool) -> Result<Report, String> {
+fn spawn_spectrogram(path: PathBuf, analysis: Analysis, waker: Option<crate::compat::Waker>) -> Result<Worker<Result<Report, String>>, String> {
+    let (send, results) = channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    thread::Builder::new().name("flac-spectrogram".into()).spawn(move || {
+        let fft = FftPlanner::new().plan_fft_forward(WINDOW);
+        let result = check(&path, fft, Some(analysis), &worker_cancelled);
+        if send.send(result).is_ok() && let Some(waker) = waker { waker(); }
+    }).map_err(|error| format!("Could not start the spectrogram: {error}"))?;
+    Ok(Worker { results, cancelled })
+}
+
+/// The result of `worker` once it is done, which also ends it.
+fn finished(worker: &mut Option<Worker<Result<Report, String>>>) -> Option<Result<Report, String>> {
+    let result = match worker.as_ref()?.results.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Disconnected) => Err("The spectrogram could not be generated.".into()),
+    };
+    *worker = None;
+    Some(result)
+}
+
+fn check(path: &Path, fft: Arc<dyn Fft<f32>>, draw: Option<Analysis>, cancelled: &AtomicBool) -> Result<Report, String> {
     analyze(path, fft, draw, cancelled, None)
 }
 
 pub fn loudness(path: &Path) -> Result<ebur128::EbuR128,String> {
     let mut meter = None;
-    analyze(path,FftPlanner::new().plan_fft_forward(WINDOW),false,&AtomicBool::new(false),Some(&mut meter))?;
+    analyze(path,FftPlanner::new().plan_fft_forward(WINDOW),None,&AtomicBool::new(false),Some(&mut meter))?;
     meter.ok_or_else(||"No audio to measure".to_owned())
 }
 
-fn analyze(path: &Path, fft: Arc<dyn Fft<f32>>, draw: bool, cancelled: &AtomicBool, mut loudness: Option<&mut Option<ebur128::EbuR128>>) -> Result<Report, String> {
+fn analyze(path: &Path, fft: Arc<dyn Fft<f32>>, draw: Option<Analysis>, cancelled: &AtomicBool, mut loudness: Option<&mut Option<ebur128::EbuR128>>) -> Result<Report, String> {
     if std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()) {
         return Err("Choose an audio file.".into());
     }
@@ -223,7 +283,7 @@ fn analyze(path: &Path, fft: Arc<dyn Fft<f32>>, draw: bool, cancelled: &AtomicBo
     // Keep the streaming demuxer, and decode frames with a codec that supports 33-bit stereo side channels.
     let mut decoder = FrameDecoder::new(info).map_err(|error| error.to_string())?;
     let mut audio = vec![Vec::new(); channels];
-    let mut capture = draw.then(|| Capture::new(sample_rate, channels, expected_frames, fft.clone()));
+    let mut capture = draw.map(|analysis| Capture::new(sample_rate, channels, expected_frames, analysis));
     let mut spectrum = Spectrum::new(sample_rate, channels, fft);
     let mut digest = Md5::new();
     let mut pcm = Vec::new();
@@ -299,24 +359,26 @@ struct WindowFft {
 }
 
 impl WindowFft {
-    fn new(fft: Arc<dyn Fft<f32>>) -> Self {
+    /// Takes as many samples at a time as `fft` is long.
+    fn new(fft: Arc<dyn Fft<f32>>, function: WindowFunction) -> Self {
+        let size = fft.len();
         Self {
             scratch: vec![Complex32::default(); fft.get_inplace_scratch_len()],
             fft,
-            bins: vec![Complex32::default(); WINDOW],
-            window: (0..WINDOW).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / WINDOW as f32).cos()).collect(),
+            bins: vec![Complex32::default(); size],
+            window: (0..size).map(|i| function.weight(i as f32 / size as f32)).collect(),
         }
     }
 
     fn transform(&mut self, samples: &[f32]) -> &[Complex32] {
         let count = samples.len();
         for (index, (bin, sample)) in self.bins.iter_mut().zip(samples).enumerate() {
-            let weight = if count == 1 { 1.0 } else { self.window[index * WINDOW / count] };
+            let weight = if count == 1 { 1.0 } else { self.window[index * self.window.len() / count] };
             *bin = Complex32::new(sample * weight, 0.0);
         }
         self.bins[count..].fill(Complex32::default());
         self.fft.process_with_scratch(&mut self.bins, &mut self.scratch);
-        &self.bins[..WINDOW / 2]
+        &self.bins[..self.window.len() / 2]
     }
 }
 
@@ -332,7 +394,7 @@ struct Spectrum {
 impl Spectrum {
     fn new(sample_rate: u32, channels: usize, fft: Arc<dyn Fft<f32>>) -> Self {
         Self {
-            transform: WindowFft::new(fft),
+            transform: WindowFft::new(fft, WindowFunction::Hann),
             peaks: vec![0.0; WINDOW / 2],
             samples: (0..channels).map(|_| Vec::with_capacity(WINDOW)).collect(),
             sample_rate,

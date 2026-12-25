@@ -1,15 +1,15 @@
 //! Routing, settings persistence, extension management, and library actions.
 
-use super::{App, LibrarySort, LibraryStatusFilter, Msg, RESOLVER_KEY, SaveState, UndoAction};
+use super::{App, ConfirmAction, LibrarySort, LibraryStatusFilter, Msg, Page, QueueFilter, RESOLVER_KEY, SaveState, StatusCommand, UndoAction};
 use crate::{
     extensions::{self, Kind},
     helpers::Helper,
     library::{self, Entry},
-    package_picker, runner,
+    runner,
     services::{self, Service},
     store::{self, ExtensionStatus, Installed, Theme, ThemePreset},
 };
-use rune::{FileDialogOptions, TextEdit, Tx};
+use crate::compat::{FileDialogOptions, TextEdit, Tx};
 use std::path::PathBuf;
 
 /// The button a helper's settings row shows.
@@ -22,6 +22,7 @@ pub enum HelperAction {
 impl App {
     pub fn dismiss_page_overlays(&mut self) {
         self.queue_menu_open = false;
+        self.library_menu = None;
         self.settings_picker_open = None;
         self.confirm_action = None;
         self.browse.upgrade = None;
@@ -214,10 +215,12 @@ impl App {
     pub fn reset_download_settings(&mut self) {
         let defaults = store::Settings::default();
         self.settings.output = defaults.output;
+        self.refresh_free_space();
         self.settings.layout = defaults.layout;
         self.template_draft = TextEdit::default();
         self.settings.auto_tag = defaults.auto_tag;
         self.settings.lyrics = defaults.lyrics;
+        self.settings.finishing = defaults.finishing;
         self.save_settings();
     }
 
@@ -234,13 +237,17 @@ impl App {
 
     pub fn set_output(&mut self, output: PathBuf) {
         self.settings.output = output;
+        self.refresh_free_space();
         self.save_settings();
     }
 
     pub fn set_output_layout(&mut self, mut layout: crate::output::Layout) {
         if layout.filename == crate::output::Filename::Custom {
             if layout.template.is_empty() { layout.template = crate::output::template::DEFAULT.into(); }
-            self.template_draft = TextEdit::new(&layout.template);
+            // Another option of the layout leaves an unsaved draft alone.
+            if (layout.filename, &layout.template) != (self.settings.layout.filename, &self.settings.layout.template) {
+                self.template_draft = TextEdit::new(&layout.template);
+            }
         }
         self.settings.layout = layout;
         self.save_settings();
@@ -252,6 +259,11 @@ impl App {
             return;
         }
         self.settings.layout.template.clone_from(&self.template_draft.text);
+        self.save_settings();
+    }
+
+    pub fn set_finishing(&mut self, finishing: crate::finishing::Preferences) {
+        self.settings.finishing = finishing;
         self.save_settings();
     }
 
@@ -457,19 +469,19 @@ impl App {
         if self.link.is_none() || self.importing > 0 {
             return;
         }
-        if self.installed.iter().any(|i| i.manifest.id == id && self.status_command_running(i)) {
-            self.warn("Wait for this extension's status check to finish before removing it.");
-            return;
-        }
-        if self.running_extension(id) {
-            self.warn("Wait for this extension's active jobs to finish before removing it.");
+        if self.needed_extension(id) {
+            self.warn("Finish or cancel this extension's jobs before removing it.");
             return;
         }
         if !self.removing.insert(id.to_owned()) {
             return;
         }
+        let command = self.stop_check(id);
         let (paths, id) = (self.paths.clone(), id.to_owned());
-        self.background(move || Msg::Removed(id.clone(), store::remove(&paths, &id)));
+        self.background(move || {
+            let result = remove_stopped(&paths, &id, command);
+            Msg::Removed(id, result)
+        });
     }
 
     pub fn remove_all_extensions_blocker(&self) -> Option<&'static str> {
@@ -477,15 +489,39 @@ impl App {
             Some("Wait for the current installation to finish.")
         } else if !self.removing.is_empty() {
             Some("Wait for the current removal to finish.")
-        } else if self.installed.iter().any(|i| self.running_extension(&i.manifest.id) || self.status_command_running(i)) {
-            Some("Wait for active jobs and extension checks to finish.")
+        } else if self.downloads_need_extensions() {
+            Some("Finish or cancel the active downloads first.")
+        } else if self.installed.iter().any(|i| self.needed_extension(&i.manifest.id)) {
+            Some("Wait for the Library and the Catalog to finish.")
         } else {
             None
         }
     }
 
+    fn downloads_need_extensions(&self) -> bool {
+        self.downloads().any(|job| job.needs_extension() && self.installed.iter().any(|i| i.manifest.id == job.extension.manifest.id))
+    }
+
+    /// Asks before removing every extension, or points to the downloads that need them.
+    pub fn ask_remove_all_extensions(&mut self) {
+        if self.removing.is_empty() {
+            let blocked = self.downloads_need_extensions();
+            self.confirm_action = Some(if blocked { ConfirmAction::ExtensionsInUse } else { ConfirmAction::RemoveAllExtensions });
+        }
+    }
+
+    pub fn show_downloads_in_use(&mut self) {
+        self.confirm_action = None;
+        self.queue_filter = QueueFilter::All;
+        self.page = Page::Downloads;
+    }
+
     pub fn remove_all_extensions(&mut self) {
         if self.link.is_none() || self.installed.is_empty() {
+            return;
+        }
+        if self.downloads_need_extensions() {
+            self.confirm_action = Some(ConfirmAction::ExtensionsInUse);
             return;
         }
         if let Some(reason) = self.remove_all_extensions_blocker() {
@@ -495,9 +531,14 @@ impl App {
         self.confirm_action = None;
         let ids: Vec<_> = self.installed.iter().map(|i| i.manifest.id.clone()).collect();
         self.removing.extend(ids.iter().cloned());
+        // Every check stops before the first wait, so none starts in the place of another.
+        let stopped: Vec<_> = ids.into_iter().map(|id| {
+            let command = self.stop_check(&id);
+            (id, command)
+        }).collect();
         let paths = self.paths.clone();
-        self.background(move || Msg::ExtensionsRemoved(ids.into_iter().map(|id| {
-            let result = store::remove(&paths, &id);
+        self.background(move || Msg::ExtensionsRemoved(stopped.into_iter().map(|(id, command)| {
+            let result = remove_stopped(&paths, &id, command);
             (id, result)
         }).collect()));
     }
@@ -506,28 +547,10 @@ impl App {
         if self.browsing_packages {
             return;
         }
-        if let Some(window) = &self.window {
-            if self.link.is_none() {
-                return;
-            }
-            match package_picker::open(window) {
-                Ok(pick) => {
-                    self.browsing_packages = true;
-                    self.background(move || Msg::PackagesPicked(pick()));
-                }
-                Err(error) => self.error(format!("Could not open package picker: {error}")),
-            }
-            return;
-        }
-
-        // Rune's scripted dialog accepts one path when no native window is present.
-        let options = FileDialogOptions { title: package_picker::TITLE.into(), ..Default::default() }
-            .filter(package_picker::FILTER, &package_picker::EXTENSIONS);
-        tx.open_file(options, |s: &mut App, result, _| match result {
-            Ok(Some(path)) => s.apply(Msg::PackagesPicked(vec![path])),
-            Ok(None) => {}
-            Err(error) => s.error(format!("Could not open package picker: {error}")),
-        });
+        self.browsing_packages = true;
+        let options = FileDialogOptions { title: "Select Extension Packages".into(), ..Default::default() }
+            .filter("Extension Packages (*.fext)", &[store::PACKAGE]);
+        tx.open_files(options, |s: &mut App, files| s.apply(Msg::PackagesPicked(files)));
     }
 
     /// Queues local extension packages.
@@ -553,12 +576,14 @@ impl App {
     pub(super) fn start_import(&mut self) {
         let Some(file) = self.pending_imports.pop_front() else { return };
         let mut in_use = self.removing.clone();
-        in_use.extend(self.installed.iter().filter(|i| self.status_command_running(i)).map(|i| i.manifest.id.clone()));
         in_use.extend(self.catalog.active_extension().map(str::to_owned));
         in_use.extend(self.jobs.iter().filter(|j| j.is_running()).map(|j| j.extension.manifest.id.clone()));
+        // No check starts while packages install, so these are all that can hold files.
+        let checks = self.status_commands.clone();
         let paths = self.paths.clone();
         self.background(move || {
-            let result = store::install_file(&paths, &file, |id| !in_use.contains(id)).map(Box::new);
+            let can_replace = |id: &str| !in_use.contains(id) && checks.get(id).is_none_or(StatusCommand::stop);
+            let result = store::install_file(&paths, &file, can_replace).map(Box::new);
             Msg::Imported(file, result)
         });
     }
@@ -579,6 +604,12 @@ impl App {
         self.drop_over = false;
         let names: Vec<String> = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
         self.warn(format!("{} is not an extension. Drop a .{} file to install one.", names.join(", "), store::PACKAGE));
+    }
+
+    /// Whether work still needs the files of an extension.
+    pub fn needed_extension(&self, id: &str) -> bool {
+        self.catalog.running_extension(id)
+            || self.jobs.iter().any(|j| j.extension.manifest.id == id && j.needs_extension())
     }
 
     pub fn running_extension(&self, id: &str) -> bool {
@@ -604,9 +635,8 @@ impl App {
             .main_file()
             .and_then(|file| self.library_files.get(file))
             .is_some_and(|info| {
-                info.sidecars
-                    .iter()
-                    .any(|(label, _)| matches!(label.as_str(), "LRC" | "TTML" | "SRT" | "TXT"))
+                info.embedded_lyrics
+                    || info.sidecars.iter().any(|(label, _)| matches!(label.as_str(), "LRC" | "TTML" | "SRT" | "TXT"))
             })
     }
 
@@ -837,7 +867,7 @@ impl App {
         let Some(url) = self.history.get(index).map(|e| e.url.clone()).filter(|u| !u.trim().is_empty()) else {
             return;
         };
-        self.url = rune::TextEdit::new(&url);
+        self.url = crate::compat::TextEdit::new(&url);
         self.batch_destination = None;
         self.page = super::Page::Downloads;
         self.enqueue();
@@ -953,7 +983,17 @@ impl App {
         entries
     }
 
+    /// Looks up the free space on the download folder's drive. The folder itself may not exist yet.
+    pub fn refresh_free_space(&self) {
+        if self.link.is_none() {
+            return;
+        }
+        let output = self.settings.output.clone();
+        self.background(move || Msg::FreeSpace(output.ancestors().find(|path| path.exists()).and_then(|path| fs2::available_space(path).ok())));
+    }
+
     pub fn refresh_library_files(&mut self) {
+        self.refresh_free_space();
         self.library_scan_serial = self.library_scan_serial.wrapping_add(1);
         if self.history.is_empty() {
             self.library_files.clear();
@@ -1016,4 +1056,12 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         return true;
     }
     haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Removes an extension once its status command, already told to stop, has ended.
+fn remove_stopped(paths: &store::Paths, id: &str, command: Option<StatusCommand>) -> Result<(), String> {
+    if command.is_some_and(|command| !command.wait()) {
+        return Err(format!("Could not remove {id}: its status check did not stop."));
+    }
+    store::remove(paths, id)
 }

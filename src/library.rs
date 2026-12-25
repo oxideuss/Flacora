@@ -22,8 +22,12 @@ use std::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SidecarInfo {
     pub exists: bool,
+    /// The audio file's size in bytes.
+    pub size: u64,
     /// Detected sidecar files alongside the audio file: (short badge label, full path).
     pub sidecars: Vec<(String, String)>,
+    /// The FLAC's own tags hold lyrics.
+    pub embedded_lyrics: bool,
 }
 
 /// Checks whether each audio file exists on disk and discovers sibling sidecar files
@@ -36,7 +40,8 @@ pub fn inspect_files(audio_paths: &[String]) -> BTreeMap<String, SidecarInfo> {
             continue;
         }
         let path = Path::new(raw);
-        let exists = path.is_file();
+        let size = fs::metadata(path).ok().filter(fs::Metadata::is_file).map(|meta| meta.len());
+        let exists = size.is_some();
         let mut sidecars = Vec::new();
         if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) {
             let entries = dir_cache.entry(parent.to_path_buf()).or_insert_with(|| {
@@ -78,7 +83,8 @@ pub fn inspect_files(audio_paths: &[String]) -> BTreeMap<String, SidecarInfo> {
             }
             sidecars.sort_by(|a, b| a.0.cmp(&b.0));
         }
-        results.insert(raw.clone(), SidecarInfo { exists, sidecars });
+        let embedded_lyrics = exists && crate::lyrics::tags_have_lyrics(path);
+        results.insert(raw.clone(), SidecarInfo { exists, size: size.unwrap_or_default(), sidecars, embedded_lyrics });
     }
     results
 }

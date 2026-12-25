@@ -64,12 +64,7 @@ impl JobHandle {
             }
             #[cfg(unix)]
             if let Some(pgid) = state.pgid.take() {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &format!("-{pgid}")])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                kill_group(pgid);
             }
             if let Some(child) = state.child.as_mut() {
                 let _ = child.kill();
@@ -85,6 +80,7 @@ pub struct Spec {
     pub cwd: PathBuf,
 }
 
+#[cfg(test)]
 /// Starts the process; every stdout/stderr line and finally the exit arrive through `send`.
 pub fn spawn(spec: Spec, send: Arc<dyn Fn(JobEvent) + Send + Sync>) -> Result<JobHandle, String> {
     let handle = JobHandle::detached();
@@ -198,12 +194,7 @@ pub fn spawn_into(handle: JobHandle, spec: Spec, send: Arc<dyn Fn(JobEvent) + Se
             }
             #[cfg(unix)]
             if let Some(pgid) = state.pgid.take() {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &format!("-{pgid}")])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                kill_group(pgid);
             }
         }
         for reader in readers {
@@ -268,6 +259,23 @@ fn assign_job_object(child: &Child) -> Option<std::os::windows::io::OwnedHandle>
             return None;
         }
         Some(job)
+    }
+}
+
+/// Kills the process group an extension leads (it was started with `process_group(0)`). Calls
+/// `kill(2)` directly: `kill -KILL -<pgid>` from procps-ng 3.3.17 (Ubuntu 22.04) kills every
+/// process the user owns instead of the group.
+#[cfg(unix)]
+fn kill_group(pgid: u32) {
+    let Ok(pgid) = libc::pid_t::try_from(pgid) else {
+        return;
+    };
+    // A group id of 0 or 1 would name the caller's own group or every process.
+    if pgid > 1 {
+        // SAFETY: kill(2) takes plain integers; a negative pid names exactly that process group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
     }
 }
 

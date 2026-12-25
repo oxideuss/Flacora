@@ -14,6 +14,8 @@ pub struct Layout {
     pub filename: Filename,
     pub folders: Folders,
     pub template: String,
+    /// Put the tracks of an album with several discs into `CD1`, `CD2`… below its folder.
+    pub disc_folders: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -95,7 +97,41 @@ pub struct TrackNames {
     pub album: Option<String>,
 }
 
+/// The folder of a track's disc, for albums with more than one.
+pub fn disc_folder(disc: Option<u32>, total: Option<u32>) -> Option<String> {
+    let disc = disc.filter(|disc| *disc > 0)?;
+    (disc > 1 || total.is_some_and(|total| total > 1)).then(|| format!("CD{disc}"))
+}
+
 impl Layout {
+    /// The folder names a download gets, as patterns; the last one with `{album}` is the album's.
+    fn folder_patterns(&self) -> Vec<&str> {
+        if self.filename == Filename::Custom {
+            let mut parts: Vec<&str> = self.template.split(['/', '\\']).collect();
+            parts.pop();
+            return parts;
+        }
+        match self.folders {
+            Folders::Single => vec![],
+            Folders::Artist => vec!["{artist}"],
+            Folders::ArtistAlbum => vec!["{album_artist}", "{album}"],
+            Folders::TrackArtistAlbum => vec!["{artist}", "{album}"],
+        }
+    }
+
+    /// Whether every album gets a folder of its own.
+    pub fn has_album_folder(&self) -> bool {
+        self.folder_patterns().iter().any(|part| part.contains("{album}"))
+    }
+
+    /// The album's folder for a download placed at `file`, above any disc folders.
+    pub fn album_folder(&self, output: &Path, file: &Path) -> Option<PathBuf> {
+        let depth = self.folder_patterns().iter().rposition(|part| part.contains("{album}"))? + 1;
+        let output = std::path::absolute(output).ok()?;
+        let folders: Vec<_> = file.parent()?.strip_prefix(&output).ok()?.components().collect();
+        (folders.len() >= depth).then(|| output.join(folders[..depth].iter().collect::<PathBuf>()))
+    }
+
     pub fn staging(&self, output: &Path) -> io::Result<Option<TempDir>> {
         let output = std::path::absolute(output)?;
         fs::create_dir_all(&output)?;
@@ -211,6 +247,10 @@ impl Layout {
         let track = tag("TRACKNUMBER").and_then(|value| {
             value.split('/').next()?.trim().parse::<u32>().ok().filter(|number| *number > 0)
         });
+        let number = |value: &str| value.trim().parse::<u32>().ok();
+        let disc = tag("DISCNUMBER").and_then(|value| number(value.split('/').next()?));
+        let discs = tag("DISCTOTAL").or_else(|| tag("TOTALDISCS")).and_then(number)
+            .or_else(|| tag("DISCNUMBER").and_then(|value| number(value.split_once('/')?.1)));
         let mut stem = self.filename.stem(original, artist, title, track);
 
         let (folder_cap, file_cap) = match self.folders {
@@ -224,7 +264,7 @@ impl Layout {
             let mut parts = template::expand(&self.template, template::Fields {
                 artist, album_artist, title, album, original, track,
                 year: &tag("DATE").unwrap_or("Unknown").chars().take(4).collect::<String>(),
-                disc: tag("DISCNUMBER").and_then(|s| s.split('/').next()?.parse().ok()),
+                disc,
             }).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
             stem = parts.pop().expect("template has a filename");
             for name in parts { directory = subfolder(&directory, &name, &base)?; }
@@ -246,6 +286,9 @@ impl Layout {
                 &component_capped(album, "Unknown Album", folder_cap),
                 &base,
             )?;
+        }
+        if self.disc_folders && self.has_album_folder() && let Some(name) = disc_folder(disc, discs) {
+            directory = subfolder(&directory, &name, &base)?;
         }
 
         let main_stem = main.file_stem().and_then(|s| s.to_str());
@@ -470,7 +513,7 @@ mod tests {
         let layout = Layout {
             filename: Filename::NumberedArtistTitle,
             folders: Folders::TrackArtistAlbum,
-            template: String::new(),
+            ..Layout::default()
         };
         let cases = [
             (Some("1/12"), "01."),
@@ -523,7 +566,7 @@ mod tests {
         let layout = Layout {
             filename: Filename::Title,
             folders: Folders::ArtistAlbum,
-            template: String::new(),
+            ..Layout::default()
         };
         let destination = root.path().join("HUNTR_X").join("Soundtrack");
         fs::create_dir_all(&destination).unwrap();
@@ -598,7 +641,7 @@ mod tests {
         let layout = Layout {
             filename: Filename::Title,
             folders: Folders::Single,
-            template: String::new(),
+            ..Layout::default()
         };
         let stage = layout.staging(root.path()).unwrap().unwrap();
         fs::write(stage.path().join("track.flac"), b"fLaC").unwrap();
@@ -630,5 +673,46 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("unsupported file type"), "{err}");
+    }
+
+    /// Saves a FLAC with these tags through `layout` and returns its folders below the output.
+    fn placed(layout: &Layout, tags: &[(&str, &str)]) -> (Vec<String>, Option<PathBuf>) {
+        let root = tempfile::tempdir().unwrap();
+        let stage = layout.staging(root.path()).unwrap().unwrap();
+        let mut tag = metaflac::Tag::new();
+        tag.push_block(metaflac::Block::StreamInfo(metaflac::block::StreamInfo { sample_rate: 44_100, num_channels: 1, bits_per_sample: 16, md5: vec![0; 16], ..Default::default() }));
+        for (key, value) in [("ARTIST", "A"), ("ALBUM", "B"), ("TITLE", "T")].iter().chain(tags) {
+            tag.set_vorbis(*key, vec![*value]);
+        }
+        tag.write_to(&mut fs::File::create(stage.path().join("track.flac")).unwrap()).unwrap();
+        let saved = layout.place(stage, root.path(), &["track.flac".into()], TrackNames::default()).unwrap();
+        let folder = |path: &Path| path.strip_prefix(root.path()).unwrap().iter().map(|part| part.to_string_lossy().into_owned()).collect();
+        let file = Path::new(&saved[0]);
+        let album = layout.album_folder(root.path(), file).map(|path| path.strip_prefix(root.path()).unwrap().to_owned());
+        (folder(file.parent().unwrap()), album)
+    }
+
+    #[test]
+    fn only_albums_with_several_discs_get_disc_folders() {
+        let layout = Layout { folders: Folders::ArtistAlbum, disc_folders: true, ..Layout::default() };
+        let album = Some(Path::new("A").join("B"));
+        for (tags, folders) in [
+            (&[("DISCNUMBER", "1"), ("DISCTOTAL", "2")][..], &["A", "B", "CD1"][..]),
+            (&[("DISCNUMBER", "1/2")], &["A", "B", "CD1"]),
+            (&[("DISCNUMBER", "2")], &["A", "B", "CD2"]),
+            (&[("DISCNUMBER", "1"), ("DISCTOTAL", "1")], &["A", "B"]),
+            (&[("DISCNUMBER", "1")], &["A", "B"]),
+            (&[], &["A", "B"]),
+        ] {
+            let (placed, found) = placed(&layout, tags);
+            assert_eq!(placed, folders, "{tags:?}");
+            assert_eq!(found, album, "cover art belongs above the disc folder");
+        }
+        let two = &[("DISCNUMBER", "1"), ("DISCTOTAL", "2")];
+        assert_eq!(placed(&Layout { disc_folders: false, ..layout.clone() }, two).0, ["A", "B"]);
+        // Albums share a folder here, so their discs would mix.
+        assert_eq!(placed(&Layout { folders: Folders::Artist, ..layout.clone() }, two), (vec!["A".into()], None));
+        let custom = Layout { filename: Filename::Custom, template: "{artist}/{album}/Files/{title}".into(), ..layout };
+        assert_eq!(placed(&custom, two), (["A", "B", "Files", "CD1"].map(String::from).into(), album));
     }
 }

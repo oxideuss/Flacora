@@ -2,7 +2,9 @@
 //! The download queue lives in `jobs`.
 
 mod actions;
+mod navigation;
 mod notifications;
+pub use navigation::Step;
 
 pub use actions::HelperAction;
 pub use notifications::{Notification, NotificationKind, UndoAction};
@@ -12,20 +14,22 @@ use crate::{
     extension_updates::{self, CheckState, Versions},
     jobs::Job,
     library::{self, Entry},
-    runner::JobEvent,
+    runner::{JobEvent, JobHandle},
     services,
-    store::{self, ExtensionStatus, Installed, Paths, Settings, Theme, Tools},
+    store::{self, ExtensionStatus, Installed, Paths, Settings, Tools},
     updates,
 };
-use rune::{Image, ImageCache, TextEdit, Tx, Waker};
+use crate::compat::{Image, ImageCache, TextEdit, Tx, Waker};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        mpsc::{Receiver, Sender, channel},
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread,
+    time::Duration,
 };
 
 /// Key in `settings.preferred` of the resolver to use when several are installed.
@@ -39,6 +43,19 @@ pub enum Page {
     Extensions,
     Settings,
     FlacChecker,
+}
+
+/// The part of Settings that is showing.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum SettingsSection {
+    #[default]
+    Downloads,
+    Appearance,
+    Defaults,
+    Helpers,
+    Queue,
+    Storage,
+    About,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -89,6 +106,9 @@ pub enum ConfirmAction {
     ClearUnsuccessful,
     RemoveExtension(String),
     RemoveAllExtensions,
+    /// Downloads still need extensions that were all to be removed. A question of its own, so its
+    /// button cannot turn into "Remove All" under the pointer once they finish.
+    ExtensionsInUse,
     ResetDownloadSettings,
 }
 
@@ -104,6 +124,8 @@ pub(crate) enum SaveState {
 pub enum Msg {
     Loaded { installed: Vec<Installed>, settings: Box<Settings>, history: Result<(library::Database, Vec<Entry>), String>, queue: Result<crate::queue::Loaded, String> },
     PackagesPicked(Vec<PathBuf>),
+    /// A downloaded FLAC got its last touches.
+    Finished(crate::finishing::Event),
     /// A package file was installed (or refused).
     Imported(PathBuf, Result<Box<Installed>, String>),
     Removed(String, Result<(), String>),
@@ -139,6 +161,8 @@ pub enum Msg {
     /// Bytes of a cached cover, for the history (`None` when the file could not be read).
     Image(String, Option<Vec<u8>>),
     LibraryFiles(u64, BTreeMap<String, library::SidecarInfo>),
+    /// The free space on the download folder's drive.
+    FreeSpace(Option<u64>),
     ScanFinished(library::collection::Scan),
     Editor(Box<library::editor::Event>),
     Upgraded(String, Result<Box<Entry>, String>),
@@ -174,6 +198,30 @@ impl Link {
     }
 }
 
+/// A running status command, which removing or replacing its extension stops.
+#[derive(Clone)]
+struct StatusCommand {
+    handle: JobHandle,
+    /// Disconnects once the command has ended.
+    ended: Arc<Mutex<Receiver<()>>>,
+    /// Set by [`Self::stop`]; a check that times out cancels its own handle.
+    stopped: Arc<AtomicBool>,
+}
+
+impl StatusCommand {
+    fn wait(&self) -> bool {
+        let ended = self.ended.lock().unwrap_or_else(|error| error.into_inner());
+        ended.recv_timeout(Duration::from_secs(10)) != Err(RecvTimeoutError::Timeout)
+    }
+
+    /// Stops the command; true once it has ended and its files can be replaced.
+    fn stop(&self) -> bool {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.handle.cancel();
+        self.wait()
+    }
+}
+
 pub struct App {
     pub paths: Paths,
     pub page: Page,
@@ -186,7 +234,8 @@ pub struct App {
     pub catalog: crate::catalog::Catalog,
     pub flac_checker: crate::flac_checker::Checker,
     pub player: Option<crate::player::Playback>,
-    pub volume: f32,
+    /// Whether the volume changed since it was last saved.
+    pub volume_unsaved: bool,
     pub loaded: bool,
     pub settings: Settings,
     pub settings_picker_open: Option<&'static str>,
@@ -197,7 +246,14 @@ pub struct App {
     pub queue_paused: bool,
     pub queue_filter: QueueFilter,
     pub queue_menu_open: bool,
+    /// The Library row whose actions menu is open.
+    pub library_menu: Option<usize>,
+    /// The player fills the window, with the lyrics.
+    pub player_full: bool,
+    /// The queue is open beside the page while the mini player plays.
+    pub player_queue: bool,
     pub automation: crate::automation::Tools,
+    pub finishing: crate::finishing::Finishing,
     pub history: Vec<Entry>,
     pub(crate) library_db: Option<library::Database>,
     pub(crate) library_revision: u64,
@@ -212,8 +268,12 @@ pub struct App {
     pub library_selected: BTreeSet<(u64, String)>,
     pub library_batch_lookup_open: bool,
     pub library_files: BTreeMap<String, library::SidecarInfo>,
+    /// The free space on the download folder's drive, once known.
+    pub free_space: Option<u64>,
     pub(crate) library_scan_serial: u64,
     pub lookup_picker: Option<(u64, String)>,
+    /// The lookup whose log the Library shows.
+    pub lookup_details: Option<u64>,
     pub track_inspector: Option<(u64, String)>,
     pub track_specs: BTreeMap<String, Option<library::TrackSpecs>>,
     pub pending_writes: BTreeSet<PathBuf>,
@@ -250,6 +310,8 @@ pub struct App {
     offline_order: BTreeSet<String>,
     /// Extensions whose status check is running.
     pub checking: BTreeMap<String, u64>,
+    /// The status commands behind those checks.
+    status_commands: BTreeMap<String, StatusCommand>,
     pub(crate) status_queue: VecDeque<String>,
     pub(crate) status_serial: u64,
     pub(crate) cover_loading: BTreeSet<String>,
@@ -261,11 +323,16 @@ pub struct App {
     pub info: Option<Notification>,
     pub notice_hovered: bool,
     pub info_hovered: bool,
+    /// Notices screen readers have yet to say, and whether at once.
+    pub unsaid: Vec<(bool, String)>,
     pub undo: Option<UndoAction>,
+    /// Lookups started from the Library whose result is still to be reported.
+    pub watched_lookups: Vec<u64>,
     pub confirm_action: Option<ConfirmAction>,
+    pub settings_section: SettingsSection,
+    pub(crate) places: navigation::History,
     /// Package files being installed.
     pub importing: usize,
-    pub(crate) window: Option<rune::WindowHandle>,
     pub(crate) browsing_packages: bool,
     pub(crate) pending_imports: VecDeque<PathBuf>,
     pub(crate) pending_checks: BTreeSet<String>,
@@ -274,6 +341,8 @@ pub struct App {
     pub flac_drop_over: bool,
     pub(crate) waker: Option<Waker>,
     pub link: Option<Link>,
+    /// Interface-only state: pending file dialogs, the applied theme and the clock.
+    pub(crate) shell: crate::ui::Shell,
 }
 
 impl Default for App {
@@ -289,7 +358,7 @@ impl Default for App {
             catalog: crate::catalog::Catalog::default(),
             flac_checker: crate::flac_checker::Checker::default(),
             player: None,
-            volume: 0.7,
+            volume_unsaved: false,
             loaded: false,
             settings: Settings::default(),
             settings_picker_open: None,
@@ -300,7 +369,11 @@ impl Default for App {
             queue_paused: false,
             queue_filter: QueueFilter::All,
             queue_menu_open: false,
+            library_menu: None,
+            player_full: false,
+            player_queue: false,
             automation: Default::default(),
+            finishing: Default::default(),
             history: Vec::new(),
             library_db: None,
             library_revision: 0,
@@ -315,8 +388,10 @@ impl Default for App {
             library_selected: BTreeSet::new(),
             library_batch_lookup_open: false,
             library_files: BTreeMap::new(),
+            free_space: None,
             library_scan_serial: 0,
             lookup_picker: None,
+            lookup_details: None,
             track_inspector: None,
             track_specs: BTreeMap::new(),
             pending_writes: BTreeSet::new(),
@@ -348,6 +423,7 @@ impl Default for App {
             extension_status: BTreeMap::new(),
             offline_order: BTreeSet::new(),
             checking: BTreeMap::new(),
+            status_commands: BTreeMap::new(),
             status_queue: VecDeque::new(),
             status_serial: 0,
             cover_loading: BTreeSet::new(),
@@ -358,10 +434,13 @@ impl Default for App {
             info: None,
             notice_hovered: false,
             info_hovered: false,
+            unsaid: Vec::new(),
             undo: None,
+            watched_lookups: Vec::new(),
             confirm_action: None,
+            settings_section: SettingsSection::default(),
+            places: navigation::History::default(),
             importing: 0,
-            window: None,
             browsing_packages: false,
             pending_imports: VecDeque::new(),
             pending_checks: BTreeSet::new(),
@@ -369,6 +448,7 @@ impl Default for App {
             flac_drop_over: false,
             waker: None,
             link: None,
+            shell: Default::default(),
         }
     }
 }
@@ -468,6 +548,7 @@ impl App {
                     | Msg::UpdateChecked(_)
                     | Msg::ExtensionVersionsChecked(_)
                     | Msg::LibraryFiles(_, _)
+                    | Msg::FreeSpace(_)
                     | Msg::Image(_, _)
                     | Msg::ExtensionStatus { .. }
             ) {
@@ -487,6 +568,8 @@ impl App {
                 self.queue_loading = false;
                 self.installed = installed;
                 self.settings = *settings;
+                self.flac_checker.analysis = self.settings.verifier.analysis;
+                self.flac_checker.look = self.settings.verifier.look;
                 self.template_draft = TextEdit::new(&self.settings.layout.template);
                 match history {
                     Ok((db, entries)) => {
@@ -559,8 +642,12 @@ impl App {
                         self.load_catalog_home_if_idle();
                         self.success(format!("Removed {name}"));
                     }
-                    Err(e) => self.error(e),
+                    Err(e) => {
+                        self.error(e);
+                        self.recheck_kept(&id);
+                    }
                 }
+                self.pump_status_checks();
             }
             Msg::ExtensionsRemoved(results) => {
                 let total = results.len();
@@ -573,7 +660,10 @@ impl App {
                             self.forget_extension(&id);
                             removed += 1;
                         }
-                        Err(error) => { first_error.get_or_insert(error); }
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                            self.recheck_kept(&id);
+                        }
                     }
                 }
                 self.load_catalog_home_if_idle();
@@ -638,6 +728,15 @@ impl App {
             Msg::ExtensionStatus { id, check, status } => {
                 if self.checking.get(&id) == Some(&check) {
                     self.checking.remove(&id);
+                    // A package whose installation then failed stopped the check, so it says nothing.
+                    if self.status_commands.remove(&id).is_some_and(|command| command.stopped.load(Ordering::SeqCst)) {
+                        if self.importing > 0 {
+                            self.pending_checks.insert(id);
+                        } else {
+                            self.check_status(&id);
+                        }
+                        return;
+                    }
                     if matches!(&status, ExtensionStatus::Unknown(_) | ExtensionStatus::Degraded)
                         && self.extension_sorts_as_offline(&id)
                     {
@@ -696,6 +795,9 @@ impl App {
                 if finished && !self.catalog.busy() && let Some(provider)=provider {
                     self.log_attempt(provider,self.catalog.error.is_none(),None);
                 }
+                if finished && !self.catalog.busy() {
+                    self.complete_saved_artwork();
+                }
                 if !self.catalog.busy() && let Some(action) = self.catalog.shelf.collecting.take()
                     && self.catalog.error.is_none() {
                     self.collect_catalog(action);
@@ -747,7 +849,9 @@ impl App {
                     self.library_files = files;
                 }
             }
+            Msg::FreeSpace(space) => self.free_space = space,
             Msg::ScanFinished(scan) => self.finish_scan(scan),
+            Msg::Finished(event) => self.on_finished(event),
             Msg::Editor(event) => self.on_edit_event(*event),
             Msg::Upgraded(path,result) => self.finish_upgrade(path,result),
             Msg::Relocated(key, result) => self.finish_relocation(key, result),
@@ -809,6 +913,7 @@ impl App {
 
     fn forget_status(&mut self, id: &str) {
         self.checking.remove(id);
+        self.status_commands.remove(id);
         self.extension_status.remove(id);
         self.offline_order.remove(id);
         self.pending_checks.remove(id);
@@ -904,11 +1009,33 @@ impl App {
             self.checking.insert(id.clone(), check);
             let paths = self.paths.clone();
             let helpers = self.settings.helpers.clone();
-            self.background(move || Msg::ExtensionStatus {
-                id,
-                check,
-                status: store::check_status(&paths, &helpers, &installed),
+            let handle = JobHandle::detached();
+            let (running, ended) = channel();
+            if !installed.manifest.status.is_empty() {
+                self.status_commands.insert(id.clone(), StatusCommand { handle: handle.clone(), ended: Arc::new(Mutex::new(ended)), stopped: Arc::default() });
+            }
+            self.background(move || {
+                let status = store::check_status(&paths, &helpers, &installed, &handle);
+                drop(running);
+                Msg::ExtensionStatus { id, check, status }
             });
+        }
+    }
+
+    /// Ends the check of an extension about to be removed. A status command that ran is
+    /// returned, as its files cannot go before it has ended.
+    fn stop_check(&mut self, id: &str) -> Option<StatusCommand> {
+        self.status_queue.retain(|queued| queued != id);
+        self.checking.remove(id);
+        let command = self.status_commands.remove(id)?;
+        command.handle.cancel();
+        Some(command)
+    }
+
+    /// Checks an extension again whose removal failed after it ended the check.
+    fn recheck_kept(&mut self, id: &str) {
+        if !self.extension_status.contains_key(id) {
+            self.check_status(id);
         }
     }
 
@@ -918,10 +1045,6 @@ impl App {
 
     pub fn any_checking(&self) -> bool {
         !self.checking.is_empty() || !self.status_queue.is_empty()
-    }
-
-    pub fn status_command_running(&self, installed: &Installed) -> bool {
-        !installed.manifest.status.is_empty() && self.is_checking(&installed.manifest.id)
     }
 
     pub fn extension_sorts_as_offline(&self, id: &str) -> bool {
@@ -1007,14 +1130,6 @@ impl App {
             let bytes = library::read_cover(&paths, &path);
             Msg::Image(path, bytes)
         });
-    }
-
-    pub fn dark(&self, system_dark: bool) -> bool {
-        match self.settings.theme {
-            Theme::System => system_dark,
-            Theme::Light => false,
-            Theme::Dark => true,
-        }
     }
 }
 

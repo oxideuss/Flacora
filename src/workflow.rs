@@ -219,7 +219,7 @@ impl App {
         changed || count != self.provider_cooldowns.len()
     }
 
-    pub(crate) fn poll_workflow(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
+    pub(crate) fn poll_workflow(&mut self, clock: f64, tx: &mut crate::compat::Tx) -> bool {
         let time = now();
         let changed = self.promote_due_retries(time);
         for job in &mut self.jobs {

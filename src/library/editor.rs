@@ -2,14 +2,13 @@
 use super::{Entry, MAX_COVER, Paths, collection::inspect};
 use crate::{
     app::{App, Msg},
-    flac_checker, store,
+    finishing, store,
 };
-use ebur128::EbuR128;
 use metaflac::{
     Tag,
     block::{Picture, PictureType},
 };
-use rune::{FileDialogOptions, TextEdit, Tx};
+use crate::compat::{FileDialogOptions, TextEdit, Tx};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -29,6 +28,9 @@ pub const FIELDS: [(&str, &str); 10] = [
     ("TRACKTOTAL", "Total Tracks"),
     ("ISRC", "ISRC"),
 ];
+
+/// Tags that belong to one track, so editing several FLACs at once never shows or writes them.
+pub const PER_TRACK: [&str; 3] = ["TITLE", "TRACKNUMBER", "ISRC"];
 
 #[derive(Default)]
 pub struct Editor {
@@ -60,7 +62,7 @@ pub enum Event {
 }
 
 impl Art {
-    fn decode(bytes: Vec<u8>) -> Result<Self, String> {
+    pub(crate) fn decode(bytes: Vec<u8>) -> Result<Self, String> {
         use image::ImageFormat;
         if bytes.len() as u64 > MAX_COVER {
             return Err("Cover art must be 10 MiB or smaller.".into());
@@ -98,7 +100,7 @@ impl Art {
             .map_err(|e| e.to_string())?;
         Self::decode(bytes)
     }
-    fn apply(&self, tag: &mut Tag) {
+    pub(crate) fn apply(&self, tag: &mut Tag) {
         tag.remove_picture_type(PictureType::CoverFront);
         let mut pic = Picture::new();
         pic.picture_type = PictureType::CoverFront;
@@ -108,6 +110,16 @@ impl Art {
         pic.data = self.bytes.clone();
         tag.push_block(metaflac::Block::Picture(pic));
     }
+    /// A JPEG copy at most `side` pixels wide and high; `None` when it is no larger already.
+    pub(crate) fn shrunk(&self, side: u32) -> Option<Self> {
+        if self.width.max(self.height) <= side {
+            return None;
+        }
+        let small = image::load_from_memory(&self.bytes).ok()?.resize(side, side, image::imageops::FilterType::Lanczos3).to_rgb8();
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&small).ok()?;
+        Self::decode(bytes).ok()
+    }
     pub fn extension(&self) -> &'static str {
         match self.mime {
             "image/png" => "png",
@@ -115,7 +127,7 @@ impl Art {
             _ => "jpg",
         }
     }
-    fn export(&self, output: &Path, folder: bool) -> Result<PathBuf, String> {
+    pub(crate) fn export(&self, output: &Path, folder: bool) -> Result<PathBuf, String> {
         let mut bytes = Vec::new();
         if folder && self.mime != "image/jpeg" {
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95)
@@ -187,59 +199,13 @@ fn read_fields(files: &[String]) -> Result<(Vec<String>, Option<Art>), String> {
 type Changes = BTreeMap<&'static str, String>;
 
 fn gains(files: &[String], album: bool) -> Result<Vec<Changes>, String> {
-    let mut groups = BTreeMap::<(String, String), Vec<usize>>::new();
-    let mut meters = Vec::new();
-    let mut peaks = Vec::new();
-    let mut changes = Vec::new();
-    for (i, file) in files.iter().enumerate() {
-        let meter = flac_checker::loudness(Path::new(file))?;
-        let loudness = meter.loudness_global().map_err(|e| e.to_string())?;
-        if !loudness.is_finite() {
-            return Err("A silent or very short track cannot be measured.".into());
-        }
-        let mut peak = 0_f64;
-        for c in 0..meter.channels() {
-            peak = peak.max(meter.sample_peak(c).map_err(|e| e.to_string())?);
-        }
-        let mut values = Changes::new();
-        values.insert(
-            "REPLAYGAIN_TRACK_GAIN",
-            format!("{:+.2} dB", -18. - loudness),
-        );
-        values.insert("REPLAYGAIN_TRACK_PEAK", format!("{peak:.8}"));
-        if album {
-            let tag = Tag::read_from_path(file).map_err(|e| e.to_string())?;
-            let field = |k| {
-                tag.get_vorbis(k)
-                    .and_then(|mut v| v.next())
-                    .unwrap_or_default()
-                    .trim()
-                    .to_lowercase()
-            };
-            let mut artist = field("ALBUMARTIST");
-            if artist.is_empty() {
-                artist = field("ARTIST");
-            }
-            let name = field("ALBUM");
-            if name.is_empty() {
-                return Err("Album Gain needs an Album tag on every selected track.".into());
-            }
-            groups.entry((artist, name)).or_default().push(i);
-        }
-        peaks.push(peak);
-        meters.push(meter);
-        changes.push(values);
-    }
-    for indices in groups.values() {
-        let loudness = EbuR128::loudness_global_multiple(indices.iter().map(|i| &meters[*i]))
-            .map_err(|e| e.to_string())?;
-        let peak = indices.iter().map(|i| peaks[*i]).fold(0_f64, f64::max);
-        for &i in indices {
-            changes[i].insert(
-                "REPLAYGAIN_ALBUM_GAIN",
-                format!("{:+.2} dB", -18. - loudness),
-            );
-            changes[i].insert("REPLAYGAIN_ALBUM_PEAK", format!("{peak:.8}"));
+    let meters = files.iter().map(|file| finishing::measure(Path::new(file))).collect::<Result<Vec<_>, _>>()?;
+    let mut changes = meters.iter().map(finishing::Meter::track_gain).collect::<Result<Vec<_>, _>>()?;
+    if album {
+        // The user picked these tracks, so they are the album, complete or not.
+        let mut albums = finishing::album_gains(&meters.iter().collect::<Vec<_>>(), false)?;
+        for (index, values) in changes.iter_mut().enumerate() {
+            values.extend(albums.remove(&index).ok_or("Album Gain needs an Album tag on every selected track.")?);
         }
     }
     Ok(changes)
@@ -387,7 +353,7 @@ impl App {
                     self.warn("Invalid or oversized tag value.");
                     return;
                 }
-                if files.len() == 1 || !value.is_empty() {
+                if files.len() == 1 || (!value.is_empty() && !PER_TRACK.contains(key)) {
                     fields.insert(*key, value.to_owned());
                 }
             }

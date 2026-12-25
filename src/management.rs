@@ -4,7 +4,7 @@ use crate::{
     extensions,
     store::{self, Installed},
 };
-use rune::{FileDialogOptions, Tx};
+use crate::compat::{FileDialogOptions, Tx};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,16 +25,16 @@ impl Stats {
     pub fn summary(&self) -> String {
         let total = self.passed.saturating_add(self.failed);
         if total == 0 {
-            return "No completed attempts yet".into();
+            return "No Completed Attempts Yet".into();
         }
         let mut text = format!(
-            "{} of {total} successful ({:.0}%)",
+            "{} of {total} Successful ({:.0}%)",
             self.passed,
             100. * self.passed as f64 / total as f64
         );
         if self.transfers > 0 {
             text.push_str(&format!(
-                " · {:.2} MiB/s average",
+                " · {:.2} MiB/s Average",
                 self.speed_sum as f64 / self.transfers as f64 / 1048576.
             ));
         }
@@ -50,6 +50,13 @@ pub struct Backup {
     options: BTreeMap<String, String>,
     disabled: BTreeSet<String>,
     lyrics: crate::lyrics::Preferences,
+}
+
+impl Backup {
+    /// For the scene that asks before restoring.
+    pub fn empty() -> Box<Backup> {
+        Box::new(Backup { version: 1, preferred: BTreeMap::new(), options: BTreeMap::new(), disabled: BTreeSet::new(), lyrics: Default::default() })
+    }
 }
 
 fn read_backup(path: &Path) -> Result<Backup, String> {

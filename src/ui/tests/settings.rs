@@ -1,313 +1,436 @@
+//! The Settings page.
+
 use super::*;
+use crate::app::{Link, Msg, RESOLVER_KEY, SaveState};
+use crate::helpers::Helper;
+use crate::output::{Filename, Folders, Layout};
+use crate::store::{self, ExtensionStatus, Theme};
+use crate::ui::theme::{MIN_WINDOW, PAGE_PAD, STATUS_BAR, TOP_BAR};
+use cpui::accesskit::Toggled;
+use cpui::{Key, Rect};
+use cpui_test::Element;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
-#[test]
-fn restored_queue_startup_is_an_explicit_saved_setting() {
-    let mut rt = runtime_at(fixtures::settings, (1080.0, 2000.0));
-    assert!(!rt.state.settings.resume_queue_on_start);
-    tap(&mut rt, "queue-startup");
-    assert!(rt.state.settings.resume_queue_on_start);
-    tap(&mut rt, "reset-queue");
-    assert!(!rt.state.settings.resume_queue_on_start);
+/// `scene` with the settings section `id` open.
+fn section(scene: fn(&mut App), id: &str) -> Harness<App> {
+    section_at(scene, id, (1180.0, 760.0))
 }
-use crate::{app::Msg, fixtures, helpers::Helper, jobs::Status};
-use std::path::PathBuf;
+
+fn section_at(scene: fn(&mut App), id: &str, size: (f32, f32)) -> Harness<App> {
+    let mut harness = harness_at(scene, size);
+    assert_eq!(harness.app.page, Page::Settings);
+    open(&mut harness, id);
+    harness
+}
+
+/// Opens the section `id` from the menu.
+fn open(harness: &mut Harness<App>, id: &str) {
+    click_key(harness, &format!("settings-nav-{id}"));
+}
+
+/// Whether the widget keyed `key` can be used. One that just appeared has a place, and so a key,
+/// from its second frame on.
+fn offers(harness: &mut Harness<App>, key: &str) -> bool {
+    harness.frame();
+    has_key(harness, key)
+}
+
+/// Whether the dialog named `title` is open.
+fn asks(harness: &Harness<App>, title: &str) -> bool {
+    harness.find(Role::Dialog, title).is_some()
+}
+
+/// The choices of the open list, in order.
+fn options(harness: &Harness<App>) -> Vec<String> {
+    harness.all(Role::ListBoxOption).iter().filter_map(|option| option.name().map(str::to_owned)).collect()
+}
+
+/// Opens the list keyed `key` and picks `option`.
+fn pick(harness: &mut Harness<App>, key: &str, option: &str) {
+    click_key(harness, key);
+    harness.click(Role::ListBoxOption, option);
+    harness.advance(Duration::from_millis(500));
+    assert!(options(harness).is_empty(), "a choice closes the list");
+}
+
+/// What the list named `name` shows as chosen.
+fn chosen(harness: &Harness<App>, name: &str) -> String {
+    harness.get(Role::ComboBox, name).node.value().unwrap_or_default().to_owned()
+}
+
+/// Whether the switch named `name` is drawn on.
+fn is_on(harness: &Harness<App>, name: &str) -> bool {
+    harness.get(Role::Switch, name).node.toggled() == Some(Toggled::True)
+}
+
+fn button(harness: &mut Harness<App>, name: &str) {
+    harness.click(Role::Button, name);
+    harness.advance(Duration::from_millis(500));
+}
+
+/// The path in Path Preview.
+fn preview(harness: &Harness<App>) -> String {
+    let label = harness.get(Role::Label, "Path Preview").rect();
+    let middle = label.y + label.h / 2.0;
+    let path = harness.all(Role::Label).into_iter().find(|text| text.rect().x > label.x && (text.center().1 - middle).abs() < 2.0);
+    path.expect("a path beside Path Preview").name().unwrap().to_owned()
+}
+
+/// The texts in the row of the helper whose Browse button is keyed `key`.
+fn helper_row(harness: &mut Harness<App>, key: &str) -> Vec<Element> {
+    let left = key_rect(harness, "settings-nav-helpers");
+    let rows = ["browse-ffmpeg", "browse-cloakbrowser"].map(|key| (key, key_center(harness, key).1));
+    let nearest = |y: f32| rows.iter().min_by(|a, b| (a.1 - y).abs().total_cmp(&(b.1 - y).abs())).unwrap().0;
+    let texts = harness.all(Role::Label).into_iter();
+    texts.filter(|text| text.rect().x > left.x + left.w && (text.center().1 - rows[0].1).abs() < 100.0 && nearest(text.center().1) == key).collect()
+}
+
+fn has_text(texts: &[Element], text: &str) -> bool {
+    texts.iter().any(|label| label.name() == Some(text))
+}
+
+/// Lets the app work in the background, which saves its settings, with its data in `root`.
+fn connect(harness: &mut Harness<App>, root: &Path) {
+    harness.app.paths.root = root.to_path_buf();
+    harness.app.link = Some(Link::new(Arc::new(|| {})));
+}
+
+/// Checks that the settings file holds the settings as they are, once the save under way ended.
+#[track_caller]
+fn assert_saved(harness: &mut Harness<App>, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while harness.app.settings_save != SaveState::Idle {
+        assert!(Instant::now() < deadline, "the save never ended");
+        std::thread::sleep(Duration::from_millis(1));
+        harness.frame();
+    }
+    assert!(store::load_settings(&harness.app.paths) == harness.app.settings, "{what} is not saved");
+}
+
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
 
 #[test]
-fn automatic_lyrics_and_embedding_are_independent_and_resettable() {
-    let mut rt = runtime_at(|s| {
+fn a_restored_queue_starts_by_itself_only_when_chosen() {
+    let mut harness = section(fixtures::settings, "queue");
+    let name = "Start Restored Queue Automatically";
+    assert!(!harness.app.settings.resume_queue_on_start && !is_on(&harness, name));
+    assert!(!offers(&mut harness, "reset-queue"));
+    click_key(&mut harness, "queue-startup");
+    assert!(harness.app.settings.resume_queue_on_start && is_on(&harness, name));
+    click_key(&mut harness, "reset-queue");
+    assert!(!harness.app.settings.resume_queue_on_start && !is_on(&harness, name));
+    assert!(!offers(&mut harness, "reset-queue"));
+}
+
+#[test]
+fn automatic_lyrics_and_embedding_are_chosen_apart_and_reset_together() {
+    fn lyrics_off(s: &mut App) {
         fixtures::lyrics_settings(s);
         s.settings.lyrics = Default::default();
-    }, (1080.0, 820.0));
-    tap(&mut rt, "auto-lyrics");
-    tap(&mut rt, "option-2");
-    assert_eq!(rt.state.settings.lyrics.provider.as_deref(), Some("musixmatch"));
-    assert!(!rt.state.settings.lyrics.embed);
-    tap(&mut rt, "embed-lyrics");
-    assert!(rt.state.settings.lyrics.embed);
-    tap(&mut rt, "auto-lyrics");
-    tap(&mut rt, "option-0");
-    assert!(rt.state.settings.lyrics.provider.is_none());
-    assert!(rt.state.settings.lyrics.embed);
-    tap(&mut rt, "reset-download-settings");
-    tap(&mut rt, "confirm-reset-download-settings");
-    assert_eq!(rt.state.settings.lyrics, Default::default());
-    assert!(runtime(fixtures::settings).find("auto-lyrics").is_none());
+    }
+    let (list, embed) = ("Automatically Get Lyrics", "Embed Lyrics in FLAC");
+    let mut harness = section(lyrics_off, "downloads");
+    assert_eq!(chosen(&harness, list), "Off");
+    pick(&mut harness, "auto-lyrics", "Musixmatch");
+    assert_eq!(harness.app.settings.lyrics.provider.as_deref(), Some("musixmatch"));
+    assert_eq!(chosen(&harness, list), "Musixmatch");
+    assert!(!harness.app.settings.lyrics.embed && !is_on(&harness, embed), "a provider leaves embedding alone");
+    click_key(&mut harness, "embed-lyrics");
+    assert!(harness.app.settings.lyrics.embed && is_on(&harness, embed));
+    pick(&mut harness, "auto-lyrics", "Off");
+    assert!(harness.app.settings.lyrics.provider.is_none());
+    assert!(harness.app.settings.lyrics.embed && is_on(&harness, embed), "Off leaves embedding alone");
+
+    click_key(&mut harness, "reset-download-settings");
+    button(&mut harness, "Reset to Default");
+    assert_eq!(harness.app.settings.lyrics, Default::default());
+    assert!(!is_on(&harness, embed));
+
+    // Without a lyrics extension there is nothing to choose, unless one was chosen before.
+    let mut harness = section(fixtures::settings, "downloads");
+    assert!(!offers(&mut harness, "auto-lyrics") && !offers(&mut harness, "embed-lyrics"));
+    harness.app.settings.lyrics.provider = Some("lrclib".into());
+    assert!(offers(&mut harness, "auto-lyrics"));
+    assert_eq!(chosen(&harness, list), "Unavailable");
 }
 
 #[test]
 fn automatic_tagging_is_off_until_enabled() {
-    let mut rt = runtime(fixtures::auto_tag_available_settings);
-    let check_size = |rt: &Runtime<App>, thumb_size| {
-        let elements = rt.elements();
-        let track = elements.iter().find(|el| el.path.ends_with("/auto-tag/track")).unwrap();
-        let thumb = elements.iter().find(|el| el.path.ends_with("/auto-tag/track/thumb")).unwrap();
-        assert_eq!((track.rect[2], track.rect[3], track.radius), (40.0, 24.0, 12.0));
-        assert_eq!((thumb.target[2], thumb.target[3]), (thumb_size, thumb_size));
-    };
-    assert!(!rt.state.settings.auto_tag);
-    check_size(&rt, 16.0);
-    tap(&mut rt, "auto-tag");
-    assert!(rt.state.settings.auto_tag);
-    check_size(&rt, 20.0);
-    tap(&mut rt, "auto-tag");
-    assert!(!rt.state.settings.auto_tag);
+    let mut harness = section(fixtures::auto_tag_available_settings, "downloads");
+    let name = "Automatically Tag Downloads";
+    assert!(!harness.app.settings.auto_tag && !is_on(&harness, name));
+    click_key(&mut harness, "auto-tag");
+    assert!(harness.app.settings.auto_tag && is_on(&harness, name));
+    click_key(&mut harness, "auto-tag");
+    assert!(!harness.app.settings.auto_tag && !is_on(&harness, name));
 }
 
 #[test]
-fn the_tagging_switch_appears_only_when_a_compatible_extension_is_available() {
-    let mut rt = runtime(fixtures::settings);
-    assert!(rt.find("setting-auto-tag").is_none());
+fn the_tagging_switch_shows_only_with_an_extension_that_can_tag() {
+    let mut harness = section(fixtures::settings, "downloads");
+    assert!(!offers(&mut harness, "auto-tag"));
 
     let mut old = fixtures::installed("tidal-web");
     old.manifest.version = "1.0.0".into();
-    rt.state.installed.push(old);
-    rt.invalidate();
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("setting-auto-tag").is_none());
+    harness.app.installed.push(old);
+    assert!(!offers(&mut harness, "auto-tag"), "an outdated extension cannot tag");
 
-    *rt.state.installed.last_mut().unwrap() = fixtures::installed("tidal-web");
-    rt.invalidate();
-    rt.frame(1.0 / 60.0);
-    let (x, y) = rt.find("setting-auto-tag-help").unwrap();
-    rt.pointer_move(x, y);
-    rt.frame(0.0);
-    rt.frame(rt.help_delay + 0.2);
-    assert_eq!(
-        rt.help_tooltip().map(|(text, _)| text),
-        Some("Update tags and cover art on new FLACs with a matching Web extension."),
-    );
-    tap(&mut rt, "auto-tag");
-    assert!(rt.state.settings.auto_tag);
+    *harness.app.installed.last_mut().unwrap() = fixtures::installed("tidal-web");
+    harness.frame();
+    assert!(shows(&harness, "Uses a matching Web extension."));
+    click_key(&mut harness, "auto-tag");
+    assert!(harness.app.settings.auto_tag);
 
-    rt.state.removing.insert("tidal-web".into());
-    rt.invalidate();
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("setting-auto-tag").is_none());
-    assert!(rt.state.settings.auto_tag);
+    harness.app.removing.insert("tidal-web".into());
+    assert!(!offers(&mut harness, "auto-tag"), "nor can one being removed");
+    assert!(harness.app.settings.auto_tag, "the choice stays for the next one");
 }
 
 #[test]
-fn settings_change_file_naming_and_folder_organization() {
-    let mut rt = runtime_at(fixtures::settings, (1280.0, 720.0));
-    tap(&mut rt, "filename");
-    tap(&mut rt, "option-2");
-    tap(&mut rt, "folders");
-    tap(&mut rt, "option-2");
-    assert_eq!(rt.state.settings.layout, crate::output::Layout {
-        filename: crate::output::Filename::TitleArtist, folders: crate::output::Folders::ArtistAlbum, template: String::new(),
-    });
+fn files_and_folders_are_named_as_chosen_in_the_chosen_folder() {
+    let mut harness = section(fixtures::settings, "downloads");
+    pick(&mut harness, "filename", "Title - Artist");
+    pick(&mut harness, "folders", "Album Artist / Album");
+    assert_eq!(harness.app.settings.layout, Layout { filename: Filename::TitleArtist, folders: Folders::ArtistAlbum, ..Default::default() });
+    assert_eq!((chosen(&harness, "File Name"), chosen(&harness, "Folder Organization")), ("Title - Artist".into(), "Album Artist / Album".into()));
 
-    tap(&mut rt, "change-output");
-    assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Folder);
+    // Cancelling the folder dialog keeps the folder.
+    let before = harness.app.settings.output.clone();
+    click_key(&mut harness, "change-output");
+    answer_dialog(&mut harness, &[]);
+    assert_eq!(harness.app.settings.output, before);
+
     let folder = PathBuf::from("C:/Music/Organized");
-    rt.resolve_file_dialog(Some(folder.clone())).unwrap();
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.settings.output, folder);
+    click_key(&mut harness, "change-output");
+    answer_dialog(&mut harness, std::slice::from_ref(&folder));
+    assert_eq!(harness.app.settings.output, folder);
+    assert!(harness.find(Role::Label, "C:/Music/Organized").is_some(), "the row shows the new folder");
+    assert_eq!(Path::new(&preview(&harness)), folder.join("HUNTR_X").join("KPop Demon Hunters").join("Golden - HUNTR_X.flac"));
 }
 
 #[test]
-fn custom_paths_preview_before_applying_and_reject_invalid_fields() {
-    let mut rt = runtime(fixtures::settings);
-    tap(&mut rt, "filename");
-    tap(&mut rt, "option-5");
-    assert!(rt.find("setting-template").is_some());
-    tap(&mut rt, "template-input");
-    rt.state.template_draft = rune::TextEdit::new("{bad}");
-    rt.invalidate();
-    rt.frame(0.0);
-    assert!(rt.find("template-error").is_some());
-    rt.state.template_draft = rune::TextEdit::new("{disc:02}/{track:02} {title}");
-    rt.invalidate();
-    for _ in 0..40 {rt.frame(1.0/60.0);}
-    tap(&mut rt, "apply-template");
-    assert_eq!(rt.state.settings.layout.template, "{disc:02}/{track:02} {title}");
-    assert!(rt.elements().iter().any(|e| e.key.as_deref()==Some("layout-preview")
-        && e.text.as_deref().is_some_and(|v|v.ends_with("01 Golden.flac"))));
-}
-
-#[test]
-fn settings_preview_numbered_tracks_in_track_artist_and_album_folders() {
-    let mut rt = runtime_at(fixtures::settings, crate::MIN_WINDOW_SIZE);
-    tap(&mut rt, "filename");
-    tap(&mut rt, "option-4");
-    tap(&mut rt, "folders");
-    tap(&mut rt, "option-3");
-    assert_eq!(rt.state.settings.layout, crate::output::Layout {
-        filename: crate::output::Filename::NumberedArtistTitle,
-        folders: crate::output::Folders::TrackArtistAlbum,
-        template: String::new(),
-    });
-    let example = rt.state.settings.output.join("HUNTR_X").join("KPop Demon Hunters").join("01.HUNTR_X - Golden.flac");
-    assert!(rt.elements().iter().any(|el| el.key.as_deref() == Some("layout-preview")
-        && el.text.as_deref() == example.to_str()));
-}
-
-#[test]
-fn settings_change_the_theme() {
-    let mut rt = runtime(fixtures::settings);
-    assert!(rt.elements().iter().any(|el| el.text.as_deref() == Some("Default Extension")));
-    assert!(rt.elements().iter().any(|el| el.text.as_deref() == Some("Link Resolver")));
-    let ([outer_x, outer_y, outer_w, outer_h], _) = rt.presented("theme-track").unwrap();
-    let ([inner_x, inner_y, inner_w, inner_h], _) = rt.presented("theme").unwrap();
-    assert_eq!((inner_x - outer_x, inner_y - outer_y, outer_w - inner_w, outer_h - inner_h), (4.0, 4.0, 8.0, 8.0));
-    let (x, y) = rt.find("theme/segment1").unwrap();
-    rt.pointer_move(x, y);
-    for _ in 0..12 {
-        rt.frame(1.0 / 60.0);
-    }
-    let elements = rt.elements();
-    let indicator = elements.iter().find(|el| el.path.ends_with("/theme/indicator")).unwrap();
-    let selected = elements.iter().find(|el| el.path.ends_with("/theme/segment0")).unwrap();
-    let hovered = elements.iter().find(|el| el.path.ends_with("/theme/segment1")).unwrap();
-    assert_eq!(selected.rect, indicator.rect);
-    assert!(hovered.hover > 0.5);
-    assert!((hovered.rect[0] - indicator.rect[0] - indicator.rect[2] - 4.0).abs() < 1.0);
-    tap(&mut rt, "theme/segment2");
-    assert_eq!(rt.state.settings.theme, crate::store::Theme::Dark);
-}
-
-#[test]
-fn theme_presets_apply_immediately_to_settings_and_download_rows() {
-    let mut rt = runtime_at(fixtures::queue, crate::MIN_WINDOW_SIZE);
-    tap(&mut rt, "nav-settings");
-
-    let fill = |rt: &Runtime<App>, key: &str| {
-        rt.elements().into_iter().find(|el| el.key.as_deref() == Some(key)).unwrap().fill
+fn a_custom_template_is_previewed_and_applied_only_when_valid() {
+    let mut harness = section(fixtures::settings, "downloads");
+    pick(&mut harness, "filename", "Custom Template");
+    assert!(!offers(&mut harness, "folders"), "the template names the folders");
+    let first = harness.app.settings.layout.template.clone();
+    let retype = |harness: &mut Harness<App>, text: &str| {
+        click_key(harness, "template-input");
+        harness.shortcut(Shortcut::command('a'));
+        harness.type_text(text);
+        harness.frame();
     };
-    let settle = |rt: &mut Runtime<App>| {
-        for _ in 0..40 {
-            rt.frame(1.0 / 60.0);
+
+    retype(&mut harness, "{bad}");
+    assert_eq!(harness.app.template_draft.text, "{bad}");
+    let error = crate::output::template::preview("{bad}").unwrap_err();
+    assert!(shows(&harness, &error), "the problem is named");
+    assert_eq!(preview(&harness), "Fix the Template to Preview");
+    assert!(!offers(&mut harness, "apply-template"), "an invalid template cannot be applied");
+    harness.key(Key::Enter);
+    assert_eq!(harness.app.settings.layout.template, first, "not by Enter either");
+    // Enter says why in a message, too.
+    button(&mut harness, "Dismiss");
+
+    let template = "{disc:02}/{track:02} {title}";
+    retype(&mut harness, template);
+    assert!(!shows(&harness, &error));
+    assert!(preview(&harness).ends_with("01 Golden.flac"), "{}", preview(&harness));
+    assert_eq!(harness.app.settings.layout.template, first, "the preview comes before applying");
+    click_key(&mut harness, "apply-template");
+    assert_eq!(harness.app.settings.layout.template, template);
+    assert!(preview(&harness).ends_with("01 Golden.flac"));
+    assert!(!offers(&mut harness, "apply-template"), "nothing is left to apply");
+
+    // Enter in the field applies too.
+    retype(&mut harness, "{artist}/{title}");
+    harness.key(Key::Enter);
+    assert_eq!(harness.app.settings.layout.template, "{artist}/{title}");
+}
+
+#[test]
+fn numbered_files_in_artist_and_album_folders_are_previewed_in_the_smallest_window() {
+    let mut harness = section_at(fixtures::settings, "downloads", MIN_WINDOW);
+    pick(&mut harness, "filename", "01.Artist - Title");
+    pick(&mut harness, "folders", "Track Artist / Album");
+    assert_eq!(harness.app.settings.layout, Layout { filename: Filename::NumberedArtistTitle, folders: Folders::TrackArtistAlbum, ..Default::default() });
+    let example = harness.app.settings.output.join("HUNTR_X").join("KPop Demon Hunters").join("01.HUNTR_X - Golden.flac");
+    assert_eq!(Path::new(&preview(&harness)), example);
+}
+
+#[test]
+fn a_path_cut_off_in_the_smallest_window_is_read_in_full_on_hover() {
+    fn long_paths(s: &mut App) {
+        fixtures::numbered_output_settings(s);
+        s.settings.output = PathBuf::from("C:/Users/you/Music").join("A Folder with a Long Name ".repeat(4).trim_end());
+        s.settings.helpers.ffmpeg_dir = Some(s.settings.output.join("FFmpeg"));
+    }
+    let mut harness = section_at(long_paths, "downloads", MIN_WINDOW);
+    let settings = harness.app.settings.clone();
+    let example = preview(&harness);
+    let folder = |path: &Path| path.to_string_lossy().into_owned();
+    for (id, path) in [("downloads", example), ("downloads", folder(&settings.output)), ("helpers", folder(settings.helpers.ffmpeg_dir.as_ref().unwrap()))] {
+        open(&mut harness, id);
+        let shown = |harness: &Harness<App>| harness.all(Role::Label).into_iter().filter(|text| text.name() == Some(&path)).count();
+        assert_eq!(shown(&harness), 1);
+        harness.hover(Role::Label, &path);
+        harness.advance(Duration::from_secs(2));
+        assert_eq!(shown(&harness), 2, "a tooltip repeats {path} in full");
+    }
+}
+
+#[test]
+fn the_colour_mode_changes_the_window_at_once() {
+    let mut harness = section(fixtures::settings, "appearance");
+    // Light and Dark hold whatever the system uses; the first mode follows it.
+    for system_dark in [true, false] {
+        harness.ctx.set_system_dark(system_dark);
+        for (segment, theme, dark) in [(1, Theme::Light, false), (2, Theme::Dark, true), (0, Theme::System, system_dark), (2, Theme::Dark, true), (0, Theme::System, system_dark)] {
+            click_key(&mut harness, &format!("theme/segment{segment}"));
+            assert_eq!(harness.app.settings.theme, theme);
+            let page = pixel(&harness, (1100.0, 600.0));
+            assert!(if dark { page < 80 } else { page > 200 }, "{theme:?} in a system with dark = {system_dark}: {page}");
         }
+    }
+
+    // The section for extensions is named in the menu, and has a row for link resolvers.
+    assert!(shows(&harness, "Default Extensions"));
+    open(&mut harness, "defaults");
+    assert!(harness.find(Role::Label, "Link Resolver").is_some());
+}
+
+#[test]
+fn the_helpers_say_how_to_get_ffmpeg_when_it_is_missing() {
+    let mut harness = section(fixtures::settings_without_ffmpeg, "helpers");
+    harness.click(Role::Link, "Downloads");
+    harness.click(Role::Link, "Settings");
+    open(&mut harness, "helpers");
+    let row = helper_row(&mut harness, "browse-ffmpeg");
+    let (status, help) = if store::CAN_DOWNLOAD_FFMPEG {
+        ("On Demand", "Extensions that need FFmpeg download FFmpeg and ffprobe on first use.")
+    } else {
+        ("Missing", "Install FFmpeg and ffprobe and add them to PATH.")
     };
-    for preset in ThemePreset::ALL {
-        tap(&mut rt, &format!("theme-preset-{}", preset.key()));
-        settle(&mut rt);
-        assert_eq!(rt.state.settings.theme_preset, preset);
-        assert_eq!(rt.state.settings.theme, store::Theme::System);
-        assert_eq!(fill(&rt, "window").hex(), theme::kit(preset, true).c.page.hex());
-    }
-
-    tap(&mut rt, "theme-preset-matcha");
-    tap(&mut rt, "theme/segment1");
-    settle(&mut rt);
-    assert_eq!(rt.state.settings.theme_preset, ThemePreset::Matcha);
-    assert_eq!(fill(&rt, "window").hex(), "#f0f0e0ff");
-    tap(&mut rt, "nav-downloads");
-    assert_eq!(fill(&rt, "job-1"), theme::kit(ThemePreset::Matcha, false).c.surface_raised_base);
+    assert!(has_text(&row, "FFmpeg") && has_text(&row, status) && has_text(&row, help), "{row:?}");
 }
 
 #[test]
-fn settings_explains_how_to_get_ffmpeg_when_it_is_missing() {
-    let mut rt = runtime(fixtures::settings_without_ffmpeg);
-    tap(&mut rt, "nav-downloads");
-    tap(&mut rt, "nav-settings");
-    assert!(rt.find("setting-ffmpeg").is_some());
-    let expected = if store::CAN_DOWNLOAD_FFMPEG { "On Demand" } else { "Missing" };
-    assert!(rt.elements().iter().any(|element| element.text.as_deref() == Some(expected)));
-}
-
-#[test]
-fn helpers_show_status_beside_the_name_and_version_below() {
-    let mut rt = runtime_at(fixtures::home, (1080.0, 1240.0));
-    tap(&mut rt, "nav-settings");
-    let elements = rt.elements();
-    for (path, label, version, status) in [
-        ("/setting-ffmpeg/", "FFmpeg", "9.0", "Ready"),
-        ("/setting-browser/", "CloakBrowser", "145.0.7632.159.7", "Installed"),
+fn helpers_show_their_status_beside_the_name_and_the_version_below() {
+    let mut harness = harness(fixtures::home);
+    harness.click(Role::Link, "Settings");
+    open(&mut harness, "helpers");
+    for (key, name, version, status) in [
+        ("browse-ffmpeg", "FFmpeg", "9.0", "Ready"),
+        ("browse-cloakbrowser", "CloakBrowser", "145.0.7632.159.7", "Installed"),
     ] {
-        let row_text = |value| elements.iter().find(|el| el.path.contains(path) && el.text.as_deref() == Some(value)).unwrap().target;
-        let [name_x, name_y, name_width, name_height] = row_text(label);
-        let [status_x, status_y, status_width, status_height] = row_text(status);
-        let [_, version_y, _, _] = row_text(version);
-        let [browse_x, _, _, _] = row_text("Browse…");
-        assert!(status_x > name_x + name_width && browse_x > status_x + status_width);
-        assert!((status_y + status_height * 0.5 - name_y - name_height * 0.5).abs() < 1.0);
-        assert!(version_y >= name_y + name_height);
+        let row = helper_row(&mut harness, key);
+        let rect = |text: &str| row.iter().find(|label| label.name() == Some(text)).unwrap_or_else(|| panic!("{text} is in the row of {name}")).rect();
+        let (name, status, version, browse) = (rect(name), rect(status), rect(version), key_rect(&mut harness, key));
+        assert!(status.x > name.x + name.w && browse.x > status.x + status.w);
+        assert!((status.y + status.h / 2.0 - name.y - name.h / 2.0).abs() < 1.5, "{name:?} {status:?}");
+        assert!(version.y >= name.y + name.h - 0.5 && (version.x - name.x).abs() < 0.5, "{name:?} {version:?}");
     }
 }
 
 #[test]
-fn settings_shows_browser_status_without_a_remove_action() {
-    for (scene, status) in [
-        (fixtures::settings as fn(&mut App), "Installed"),
-        (fixtures::settings_without_browser, "On Demand"),
-    ] {
-        let mut rt = runtime(scene);
-        tap(&mut rt, "nav-downloads");
-        tap(&mut rt, "nav-settings");
-        assert!(rt.elements().iter().any(|el| {
-            el.path.contains("/setting-browser/") && el.text.as_deref() == Some(status)
-        }));
-        assert!(rt.find("remove-browser").is_none());
+fn the_browser_shows_its_status_and_cannot_be_removed() {
+    for (scene, status) in [(fixtures::settings as fn(&mut App), "Installed"), (fixtures::settings_without_browser, "On Demand")] {
+        let mut harness = section(scene, "helpers");
+        harness.click(Role::Link, "Downloads");
+        harness.click(Role::Link, "Settings");
+        open(&mut harness, "helpers");
+        let row = helper_row(&mut harness, "browse-cloakbrowser");
+        assert!(has_text(&row, status), "{status}: {row:?}");
+        assert!(!keys(&mut harness).iter().any(|(key, _)| key.contains("remove")));
+        assert!(!harness.all(Role::Button).iter().any(|button| button.name().is_some_and(|name| name.contains("Remove"))));
     }
 }
 
 #[test]
-fn newer_helper_builds_offer_an_update_that_shows_progress() {
-    let mut rt = runtime_at(fixtures::settings_helper_updates, (1080.0, 1360.0));
-    tap(&mut rt, "nav-downloads");
-    tap(&mut rt, "nav-settings");
-    let has_text = |rt: &Runtime<App>, path: &str, value: &str| {
-        rt.elements().iter().any(|el| el.path.contains(path) && el.text.as_deref() == Some(value))
-    };
-    assert!(has_text(&rt, "/setting-ffmpeg/", "Update Available"));
-    assert!(has_text(&rt, "/setting-ffmpeg/", "9.0 → 9.1"));
-    assert!(has_text(&rt, "/setting-browser/", "145.0.7632.159.7 → 159.0.8154.58.1"));
-    tap(&mut rt, "update-browser");
-    assert_eq!(rt.state.helper_installs.get(&Helper::Browser), Some(&0.0));
-    rt.frame(0.0);
-    assert!(rt.find("update-browser").is_none());
-    assert!(rt.find("helper-progress-browser").is_some());
-    assert!(has_text(&rt, "/setting-browser/", "Updating 0%"));
-    assert!(rt.find("update-ffmpeg").is_some());
+fn a_newer_helper_offers_an_update_that_shows_its_progress() {
+    let mut harness = section(fixtures::settings_helper_updates, "helpers");
+    let row = helper_row(&mut harness, "browse-ffmpeg");
+    assert!(has_text(&row, "Update Available") && has_text(&row, "9.0 → 9.1"), "{row:?}");
+    let row = helper_row(&mut harness, "browse-cloakbrowser");
+    assert!(has_text(&row, "Update Available") && has_text(&row, "145.0.7632.159.7 → 159.0.8154.58.1"), "{row:?}");
+    assert!(harness.all(Role::ProgressIndicator).is_empty());
 
-    rt.state.apply(Msg::HelperInstalled(Helper::Browser, Ok("159.0.8154.58.1".into())));
-    assert!(rt.state.helper_installs.is_empty());
-    assert!(rt.state.info.is_some());
+    click_key(&mut harness, "update-browser");
+    assert_eq!(harness.app.helper_installs.get(&Helper::Browser), Some(&0.0));
+    assert!(!offers(&mut harness, "update-browser"));
+    assert!(has_text(&helper_row(&mut harness, "browse-cloakbrowser"), "Updating 0%"));
+    assert_eq!(harness.all(Role::ProgressIndicator).len(), 1);
+    assert!(offers(&mut harness, "update-ffmpeg"), "the other helper can still be updated");
+    harness.app.apply(Msg::HelperProgress(Helper::Browser, 0.42));
+    let row = helper_row(&mut harness, "browse-cloakbrowser");
+    assert!(has_text(&row, "Updating 42%") && has_text(&row, "159.0.8154.58.1"), "{row:?}");
+
+    harness.app.apply(Msg::HelperInstalled(Helper::Browser, Ok("159.0.8154.58.1".into())));
+    harness.frame();
+    assert!(harness.app.helper_installs.is_empty());
+    assert!(harness.all(Role::ProgressIndicator).is_empty());
+    assert!(shows(&harness, "CloakBrowser 159.0.8154.58.1 is installed."));
 }
 
 #[test]
-fn helpers_offer_installs_but_leave_chosen_and_current_builds_alone() {
-    let latest = fixtures::settings_helper_updates_latest();
-    let mut rt = runtime_at(fixtures::settings_without_browser, (1080.0, 1360.0));
-    rt.state.helper_latest = Some(latest.clone());
-    tap(&mut rt, "nav-downloads");
-    tap(&mut rt, "nav-settings");
-    assert!(rt.find("install-browser").is_some());
-    assert!(rt.elements().iter().any(|el| el.path.contains("/setting-browser/") && el.text.as_deref() == Some("Not Installed")));
+fn helpers_offer_an_install_but_leave_chosen_and_current_builds_alone() {
+    fn missing(s: &mut App) {
+        fixtures::settings_without_browser(s);
+        s.helper_latest = Some(fixtures::settings_helper_updates_latest());
+    }
+    let mut harness = section(missing, "helpers");
+    let row = helper_row(&mut harness, "browse-cloakbrowser");
+    assert!(has_text(&row, "Not Installed") && has_text(&row, "159.0.8154.58.1 Available"), "{row:?}");
+    click_key(&mut harness, "install-browser");
+    assert_eq!(harness.app.helper_installs.get(&Helper::Browser), Some(&0.0));
+    assert!(has_text(&helper_row(&mut harness, "browse-cloakbrowser"), "Installing 0%"));
 
-    let mut rt = runtime_at(fixtures::settings_helper_overrides, (1080.0, 1360.0));
-    rt.state.helper_latest = Some(latest.clone());
-    tap(&mut rt, "nav-downloads");
-    tap(&mut rt, "nav-settings");
-    assert!(rt.find("update-browser").is_none() && rt.find("update-ffmpeg").is_none());
-
-    let mut rt = runtime_at(fixtures::settings, (1080.0, 1360.0));
-    let mut current = latest;
-    current.ffmpeg.as_mut().unwrap().version = "9.0".into();
-    current.browser.as_mut().unwrap().version = "145.0.7632.159.7".into();
-    rt.state.helper_latest = Some(current);
-    tap(&mut rt, "nav-downloads");
-    tap(&mut rt, "nav-settings");
-    assert!(rt.find("update-browser").is_none() && rt.find("update-ffmpeg").is_none());
+    fn overridden(s: &mut App) {
+        fixtures::settings_helper_overrides(s);
+        s.helper_latest = Some(fixtures::settings_helper_updates_latest());
+    }
+    // Nothing is installed over a choice that stopped working.
+    fn broken(s: &mut App) {
+        overridden(s);
+        let tools = s.tools.as_mut().unwrap();
+        (tools.ffmpeg, tools.browser) = (None, None);
+    }
+    fn current(s: &mut App) {
+        fixtures::settings(s);
+        let mut latest = fixtures::settings_helper_updates_latest();
+        latest.ffmpeg.as_mut().unwrap().version = "9.0".into();
+        latest.browser.as_mut().unwrap().version = "145.0.7632.159.7".into();
+        s.helper_latest = Some(latest);
+    }
     // FFmpeg found on PATH is not Flacora's to update.
-    rt.state.tools.as_mut().unwrap().ffmpeg_managed = None;
-    rt.state.helper_latest = Some(fixtures::settings_helper_updates_latest());
-    assert!(rt.state.helper_action(Helper::Ffmpeg).is_none());
+    fn on_path(s: &mut App) {
+        fixtures::settings_helper_updates(s);
+        s.tools.as_mut().unwrap().ffmpeg_managed = None;
+    }
+    for (name, scene, browser) in [("chosen", overridden as fn(&mut App), false), ("chosen and gone", broken, false), ("current", current, false), ("on PATH", on_path, true)] {
+        let mut harness = section(scene, "helpers");
+        let keys = keys(&mut harness);
+        let offered = |key: &str| keys.iter().any(|(k, _)| k == key);
+        assert!(!offered("update-ffmpeg") && !offered("install-ffmpeg"), "{name}");
+        assert_eq!(offered("update-browser") || offered("install-browser"), browser, "{name}");
+        assert!(offered("browse-ffmpeg") && offered("browse-cloakbrowser"), "{name}");
+        for key in ["browse-ffmpeg", "browse-cloakbrowser"] {
+            assert_eq!(has_text(&helper_row(&mut harness, key), "Unavailable"), name == "chosen and gone", "{name}: {key}");
+        }
+    }
 }
 
 #[test]
-fn helpers_can_be_browsed_persisted_and_reset() {
-    let mut rt = runtime_at(fixtures::settings, (1080.0, 1360.0));
+fn helpers_can_be_browsed_for_kept_and_reset() {
     let root = tempfile::tempdir().unwrap();
-    rt.state.paths.root = root.path().to_path_buf();
-    let ffmpeg = root.path().join("FFmpeg");
-    let bin = ffmpeg.join("bin");
+    let bin = root.path().join("FFmpeg").join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let executable = |dir: &std::path::Path, name: &str| {
-        #[cfg(windows)]
-        let name = format!("{name}.exe");
-        let path = dir.join(name);
+    let executable = |dir: &Path, name: &str| {
+        let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&path, []).unwrap();
         #[cfg(unix)]
         {
@@ -320,611 +443,467 @@ fn helpers_can_be_browsed_persisted_and_reset() {
     executable(&bin, "ffprobe");
     let browser = executable(root.path(), "chrome");
 
-    tap(&mut rt, "browse-ffmpeg");
-    assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Folder);
-    rt.resolve_file_dialog(Some(ffmpeg)).unwrap();
-    rt.frame(0.0);
-    assert_eq!(rt.state.settings.helpers.ffmpeg_dir.as_ref(), Some(&bin));
+    let mut harness = section(fixtures::settings, "helpers");
+    connect(&mut harness, &root.path().join("data"));
+    assert!(!offers(&mut harness, "reset-helpers"));
+    // Cancelling chooses nothing.
+    click_key(&mut harness, "browse-ffmpeg");
+    answer_dialog(&mut harness, &[]);
+    assert_eq!(harness.app.settings.helpers, store::HelperPaths::default());
 
-    tap(&mut rt, "browse-cloakbrowser");
-    assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
-    rt.resolve_file_dialog(Some(browser.clone())).unwrap();
-    rt.frame(0.0);
-    assert_eq!(rt.state.settings.helpers.browser_executable.as_ref(), Some(&browser));
+    // A folder is searched for its bin folder, too.
+    click_key(&mut harness, "browse-ffmpeg");
+    answer_dialog(&mut harness, &[root.path().join("FFmpeg")]);
+    assert_eq!(harness.app.settings.helpers.ffmpeg_dir.as_ref(), Some(&bin));
+    assert!(has_text(&helper_row(&mut harness, "browse-ffmpeg"), &bin.to_string_lossy()));
+    assert_saved(&mut harness, "the FFmpeg folder");
+    click_key(&mut harness, "browse-cloakbrowser");
+    answer_dialog(&mut harness, std::slice::from_ref(&browser));
+    assert_eq!(harness.app.settings.helpers.browser_executable.as_ref(), Some(&browser));
+    assert!(has_text(&helper_row(&mut harness, "browse-cloakbrowser"), &browser.to_string_lossy()));
+    assert_saved(&mut harness, "the browser");
 
-    tap(&mut rt, "browse-ffmpeg");
-    rt.resolve_file_dialog(Some(root.path().to_path_buf())).unwrap();
-    rt.frame(0.0);
-    assert_eq!(rt.state.settings.helpers.ffmpeg_dir.as_ref(), Some(&bin));
-    assert!(rt.state.notice.is_some());
+    // A folder without FFmpeg says so and changes nothing.
+    click_key(&mut harness, "browse-ffmpeg");
+    answer_dialog(&mut harness, &[root.path().to_path_buf()]);
+    assert_eq!(harness.app.settings.helpers.ffmpeg_dir.as_ref(), Some(&bin));
+    assert!(harness.app.notice.is_some() && shows(&harness, "Choose a folder containing both"));
 
-    store::save_settings(&rt.state.paths, &rt.state.settings).unwrap();
-    assert_eq!(store::load_settings(&rt.state.paths).helpers, rt.state.settings.helpers);
-    tap(&mut rt, "reset-helpers");
-    assert_eq!(rt.state.settings.helpers, store::HelperPaths::default());
-    assert!(rt.find("reset-helpers").is_none());
+    // Without background work, as a reset looks for FFmpeg on PATH and runs it.
+    harness.app.link = None;
+    click_key(&mut harness, "reset-helpers");
+    assert_eq!(harness.app.settings.helpers, store::HelperPaths::default());
+    assert!(!offers(&mut harness, "reset-helpers"));
 }
 
 #[test]
-fn settings_has_a_bottom_gutter_at_the_end_of_the_list() {
-    let mut rt = runtime(fixtures::settings);
-    rt.wheel(760.0, 520.0, -2000.0);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.scroll_at_bottom("settings-list"), Some(true));
-    assert!(rt.find("setting-data").is_none());
-    assert!(rt.find("open-data").is_none());
-    assert!(rt.find("setting-cover-cache").is_some());
-    assert!(rt.find("setting-history").is_some());
-    let ([_, y, _, h], _) = rt.presented("group-storage").unwrap();
-    assert!((720.0 - (y + h) - 24.0).abs() < 1.0, "bottom edge was {}", y + h);
+fn long_sections_scroll_to_an_end_with_space_under_it() {
+    fn everything(s: &mut App) {
+        fixtures::lyrics_settings(s);
+        s.settings.layout = Layout { filename: Filename::Custom, template: "{album}/{title}".into(), ..Default::default() };
+        s.template_draft = crate::compat::TextEdit::new("{album}/{title}");
+    }
+    let bottom = MIN_WINDOW.1 - STATUS_BAR;
+    let mut harness = section_at(everything, "downloads", MIN_WINDOW);
+    let last = key_rect(&mut harness, "reset-download-settings");
+    assert!(last.y + last.h > bottom, "the section is longer than the window: {last:?}");
+    harness.scroll_at((900.0, 300.0), 0.0, 2000.0);
+    harness.settle();
+    let last = key_rect(&mut harness, "reset-download-settings");
+    assert!((bottom - (last.y + last.h) - PAGE_PAD).abs() < 1.0, "ends at {} of {bottom}", last.y + last.h);
+    // It can be used there, and the menu stayed.
+    click_key(&mut harness, "reset-download-settings");
+    assert!(harness.find(Role::Button, "Cancel").is_some());
+    button(&mut harness, "Cancel");
+    assert!(key_rect(&mut harness, "settings-nav-downloads").y > TOP_BAR);
+
+    // Another section starts at its top.
+    open(&mut harness, "storage");
+    let keys = keys(&mut harness);
+    let rect = |key: &str| keys.iter().find(|(k, _)| k == key).unwrap_or_else(|| panic!("no widget keyed {key}")).1;
+    assert!(rect("clear-cover-cache").y > TOP_BAR && rect("settings-clear-history").y > rect("clear-cover-cache").y);
+    assert!(!keys.iter().any(|(key, _)| key == "open-data"), "the data folder is not offered");
 }
 
 #[test]
-fn settings_option_help_appears_in_tooltips() {
-    let mut rt = runtime(fixtures::numbered_output_settings);
-    for (key, help) in [
-        ("setting-filename-help", "Uses the file's track number when available."),
-        ("setting-folders-help", "Group new downloads inside the selected folder."),
-        ("setting-theme-help", "Follow the system, or always use light or dark."),
+fn every_section_fits_the_narrowest_window() {
+    for (scene, id) in [
+        (fixtures::finishing_settings as fn(&mut App), "downloads"),
+        (fixtures::settings_matcha, "appearance"),
+        (fixtures::settings_live_defaults, "defaults"),
+        (fixtures::settings_helper_updates, "helpers"),
+        (fixtures::settings_automation, "queue"),
+        (fixtures::settings, "storage"),
+        (fixtures::settings_update_available, "about"),
     ] {
-        assert!(rt.elements().iter().all(|el| el.text.as_deref() != Some(help)));
-        let (x, y) = rt.find(key).unwrap();
-        rt.pointer_move(x, y);
-        rt.frame(0.0);
-        rt.frame(rt.help_delay + 0.2);
-        assert_eq!(rt.help_tooltip().map(|(text, _)| text), Some(help));
+        // As narrow as it gets, and high enough to show every row.
+        let size = (MIN_WINDOW.0, 900.0);
+        let mut harness = section_at(scene, id, size);
+        let menu = key_rect(&mut harness, "settings-nav-about");
+        let controls: Vec<_> = keys(&mut harness).into_iter().filter(|(_, rect)| rect.x > menu.x + menu.w && rect.y > TOP_BAR && rect.y < size.1 - STATUS_BAR).collect();
+        assert!(!controls.is_empty(), "{id}");
+        for (index, (key, rect)) in controls.iter().enumerate() {
+            assert!(rect.x + rect.w <= MIN_WINDOW.0 - PAGE_PAD, "{key} is cut off: {rect:?}");
+            for (other, at) in &controls[index + 1..] {
+                assert!(!overlap(*rect, *at), "{key} {rect:?} covers {other} {at:?}");
+            }
+        }
+        // No text runs under a control.
+        for label in harness.all(Role::Label) {
+            let text = label.rect();
+            for (key, rect) in &controls {
+                let inside = text.x >= rect.x && text.x + text.w <= rect.x + rect.w + 0.5;
+                assert!(inside || !overlap(text, *rect), "{:?} {text:?} runs under {key} {rect:?}", label.name());
+            }
+        }
     }
-    tap(&mut rt, "filename");
-    assert!(rt.find("filename-list").is_some());
 }
 
 #[test]
-fn default_dropdown_fits_beside_its_label_at_minimum_width() {
-    let rt = runtime_at(fixtures::settings, crate::MIN_WINDOW_SIZE);
-    let ([row_x, _, row_w, _], _) = rt.presented("setting-default-qobuz").unwrap();
-    let ([label_x, label_y, label_w, label_h], _) = rt.presented("default-qobuz-help").unwrap();
-    let ([x, y, width, height], _) = rt.presented("default-qobuz").unwrap();
-    assert!(x >= label_x + label_w);
-    assert!((y + height / 2.0 - (label_y + label_h / 2.0)).abs() < 0.1);
-    assert!((x + width - (row_x + row_w - FLACORA.spacing.small)).abs() < 0.1);
-    assert_eq!(width, 148.0);
+fn choices_that_need_it_explain_themselves() {
+    let numbered = "Uses the file's track number when available.";
+    let mut harness = section(fixtures::settings, "downloads");
+    assert!(!shows(&harness, numbered));
+    pick(&mut harness, "filename", "01.Artist - Title");
+    assert!(shows(&harness, numbered));
+    // The list still opens from its row.
+    click_key(&mut harness, "filename");
+    assert_eq!(options(&harness), Filename::ALL.map(Filename::label));
+    harness.key(Key::Escape);
+
+    open(&mut harness, "appearance");
+    let gothic = "Gothic uses a dark palette in every mode.";
+    assert!(!shows(&harness, gothic));
+    click_key(&mut harness, "theme-preset-gothic");
+    assert!(shows(&harness, gothic));
 }
 
 #[test]
-fn default_extension_controls_align_right_stay_compact_and_reveal_help_on_hover() {
-    let mut rt = runtime_at(fixtures::settings, (1080.0, 1040.0));
-    let ([x, _, width, height], _) = rt.presented("default-qobuz").unwrap();
-    let right = x + width;
-    let elements = rt.elements();
-    for key in ["default-qobuz", "default-tidal", "default-deezer", "default-amazon", "default-resolver"] {
-        let ([x, _, w, h], _) = rt.presented(key).unwrap();
-        assert!((x + w - right).abs() < 0.1, "{key}");
-        assert_eq!((w, h), (width, height), "{key}");
-        assert!(rt.find(&format!("{key}-list")).is_none(), "{key}");
+fn a_default_extension_fits_beside_its_service_in_the_smallest_window() {
+    let mut harness = section_at(fixtures::settings, "defaults", MIN_WINDOW);
+    for (key, service) in [("default-qobuz", "Qobuz"), ("default-tidal", "Tidal"), ("default-amazon", "Amazon Music"), ("default-resolver", "Link Resolver")] {
+        let (label, list) = (harness.get(Role::Label, service).rect(), key_rect(&mut harness, key));
+        assert!(list.x >= label.x + label.w, "{service}: {label:?} {list:?}");
+        assert!(list.x + list.w <= MIN_WINDOW.0 - PAGE_PAD, "{service} is cut off: {list:?}");
+        if key != "default-resolver" {
+            assert!((list.y + list.h / 2.0 - label.y - label.h / 2.0).abs() < 1.0, "{service}: {label:?} {list:?}");
+        }
     }
-
-    let help = "Finds Spotify, Apple Music and YouTube tracks on a service you can download from.";
-    assert!(elements.iter().all(|el| el.text.as_deref() != Some(help)));
-    let (x, y) = rt.find("default-resolver-help").unwrap();
-    rt.pointer_move(x, y);
-    rt.frame(0.0);
-    rt.frame(rt.help_delay + 0.2);
-    assert_eq!(rt.help_tooltip().map(|(text, _)| text), Some(help));
-
-    tap(&mut rt, "default-resolver");
-    tap(&mut rt, "option-1");
-    assert_eq!(rt.state.settings.preferred.get(crate::app::RESOLVER_KEY).map(String::as_str), Some("odesli"));
-    assert!(rt.find("default-resolver-list").is_none());
-    assert!(rt.find("reset-default-extensions").is_some());
-    tap(&mut rt, "default-resolver");
-    tap(&mut rt, "option-0");
-    assert!(!rt.state.settings.preferred.contains_key(crate::app::RESOLVER_KEY));
-    assert!(rt.find("reset-default-extensions").is_none());
 }
 
 #[test]
-fn default_dropdown_dismisses_without_changing_the_preference() {
-    let mut rt = runtime_at(fixtures::settings_default_dropdown, (1080.0, 820.0));
-    assert!(rt.find("default-tidal-list").is_some());
-    rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("default-tidal-list").is_none());
+fn default_extension_lists_line_up_and_choose_a_link_resolver() {
+    let mut harness = section(fixtures::settings, "defaults");
+    let first = key_rect(&mut harness, "default-qobuz");
+    for key in ["default-tidal", "default-deezer", "default-amazon", "default-resolver"] {
+        let list = key_rect(&mut harness, key);
+        assert!((list.x + list.w - first.x - first.w).abs() < 0.1, "{key}");
+        assert_eq!((list.w, list.h), (first.w, first.h), "{key}");
+    }
+    assert!(options(&harness).is_empty(), "every list starts closed");
+    assert!(shows(&harness, "For Spotify, Apple Music and YouTube links."));
+    assert!(!offers(&mut harness, "reset-default-extensions"));
 
-    tap(&mut rt, "default-tidal");
-    tap(&mut rt, "default-tidal-help");
-    assert!(rt.find("default-tidal-list").is_none());
-    assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("nereus"));
+    click_key(&mut harness, "default-resolver");
+    assert_eq!(options(&harness), ["Automatic", "Odesli", "Squigly"]);
+    harness.click(Role::ListBoxOption, "Odesli");
+    harness.advance(Duration::from_millis(500));
+    assert!(options(&harness).is_empty());
+    assert_eq!(harness.app.settings.preferred.get(RESOLVER_KEY).map(String::as_str), Some("odesli"));
+    assert_eq!(chosen(&harness, "Link Resolver"), "Odesli");
+    assert!(offers(&mut harness, "reset-default-extensions"));
+    pick(&mut harness, "default-resolver", "Automatic");
+    assert!(!harness.app.settings.preferred.contains_key(RESOLVER_KEY));
+    assert!(!offers(&mut harness, "reset-default-extensions"));
 }
 
 #[test]
-fn default_dropdowns_update_when_live_services_change() {
-    let mut rt = runtime_at(fixtures::settings_live_defaults, (1080.0, 1040.0));
-    let shows = |rt: &Runtime<App>, key: &str, label: &str| {
-        rt.elements().iter().any(|el| el.path.contains(&format!("/{key}/")) && el.text.as_deref() == Some(label))
+fn a_default_extension_list_closes_without_a_choice() {
+    let mut harness = section(fixtures::settings_default_dropdown, "defaults");
+    let kept = |harness: &Harness<App>| {
+        assert_eq!(harness.app.settings.preferred.get("tidal").map(String::as_str), Some("nereus"));
+        assert_eq!(chosen(harness, "Tidal"), "Nereus");
     };
-    assert!(shows(&rt, "default-tidal-list", "Athena"));
-    tap(&mut rt, "option-3");
-    assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("athena"));
+    click_key(&mut harness, "default-tidal");
+    assert!(!options(&harness).is_empty());
+    harness.key(Key::Escape);
+    harness.advance(Duration::from_millis(500));
+    assert!(options(&harness).is_empty(), "Escape closes it");
+    kept(&harness);
 
+    click_key(&mut harness, "default-tidal");
+    assert!(!options(&harness).is_empty());
+    let outside = harness.get(Role::Label, "Tidal").center();
+    harness.click_at(outside);
+    harness.advance(Duration::from_millis(500));
+    assert!(options(&harness).is_empty(), "so does a press beside it");
+    kept(&harness);
+    assert_eq!(harness.app.page, Page::Settings);
+}
+
+#[test]
+fn default_extension_lists_follow_the_services_that_are_up() {
+    let mut harness = section(fixtures::settings_live_defaults, "defaults");
+    let preferred = |harness: &Harness<App>| harness.app.settings.preferred.get("tidal").cloned();
+    pick(&mut harness, "default-tidal", "Athena");
+    assert_eq!(preferred(&harness).as_deref(), Some("athena"));
+
+    // Athena reports only Tidal as up.
     for key in ["default-qobuz", "default-deezer", "default-amazon"] {
-        tap(&mut rt, key);
-        assert!(rt.find(&format!("{key}-list")).is_some());
-        assert!(!shows(&rt, &format!("{key}-list"), "Athena"));
-        tap(&mut rt, "option-0");
+        click_key(&mut harness, key);
+        let listed = options(&harness);
+        assert!(listed.len() > 1 && !listed.contains(&"Athena".to_owned()), "{key}: {listed:?}");
+        harness.click(Role::ListBoxOption, "Automatic");
+        harness.advance(Duration::from_millis(500));
     }
 
-    tap(&mut rt, "default-tidal");
-    for (check, services) in [(1, Vec::new()), (2, vec!["Tidal".into()])] {
-        rt.state.checking.insert("athena".into(), check);
-        rt.state.apply(crate::app::Msg::ExtensionStatus {
-            id: "athena".into(),
-            check,
-            status: store::ExtensionStatus::Services(services),
-        });
-        rt.invalidate();
-        rt.frame(1.0 / 60.0);
-        assert_eq!(shows(&rt, "default-tidal-list", "Athena"), check == 2);
-        let selected = if check == 1 { "Automatic" } else { "Athena" };
-        assert!(shows(&rt, "default-tidal", selected));
-        assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("athena"));
+    // The open list follows a new status, and the choice comes back with the service.
+    click_key(&mut harness, "default-tidal");
+    for (check, services) in [(1, Vec::new()), (2, vec!["Tidal".to_owned()])] {
+        harness.app.checking.insert("athena".into(), check);
+        harness.app.apply(Msg::ExtensionStatus { id: "athena".into(), check, status: ExtensionStatus::Services(services) });
+        harness.frame();
+        assert_eq!(options(&harness).contains(&"Athena".to_owned()), check == 2);
+        assert_eq!(chosen(&harness, "Tidal"), if check == 1 { "Automatic" } else { "Athena" });
+        assert_eq!(preferred(&harness).as_deref(), Some("athena"));
     }
 }
 
 #[test]
-fn resets_restore_only_their_settings_group_and_hide_at_default() {
-    let mut rt = runtime_at(fixtures::settings_customized, (1080.0, 1360.0));
+fn default_extensions_stay_while_their_services_are_down() {
+    let mut harness = section(fixtures::settings, "downloads");
+    for id in ["apollo", "athena", "zeus"] {
+        harness.app.extension_status.insert(id.into(), ExtensionStatus::Services(Vec::new()));
+    }
+    harness.frame();
+    assert!(preview(&harness).ends_with("HUNTR_X - Golden.flac"));
+    open(&mut harness, "defaults");
+    click_key(&mut harness, "default-tidal");
+    assert_eq!(options(&harness), ["Automatic", "Nereus"], "only extensions that are up are offered");
+    harness.click(Role::ListBoxOption, "Nereus");
+    harness.advance(Duration::from_millis(500));
+    assert_eq!(harness.app.settings.preferred.get("tidal").map(String::as_str), Some("nereus"));
+
+    // With none up the row stays and says so.
+    harness.app.extension_status.insert("nereus".into(), ExtensionStatus::Services(Vec::new()));
+    assert!(offers(&mut harness, "default-tidal"));
+    assert!(shows(&harness, "No extension is available right now."));
+    open(&mut harness, "helpers");
+    key_center(&mut harness, "refresh-tools");
+}
+
+#[test]
+fn resets_restore_only_their_section_and_go_once_nothing_is_changed() {
+    let mut harness = section(fixtures::settings_customized, "downloads");
     let defaults = store::Settings::default();
-    rt.state.settings.options.insert("nereus/quality".into(), "high".into());
-    let mut expected = rt.state.settings.clone();
+    harness.app.settings.options.insert("nereus/quality".into(), "high".into());
+    let mut expected = harness.app.settings.clone();
+    let title = "Reset download settings?";
 
-    tap(&mut rt, "reset-download-settings");
-    assert!(rt.find("reset-download-settings-dialog").is_some());
-    assert_eq!(rt.state.settings, expected);
-    tap(&mut rt, "cancel-reset-download-settings");
-    assert!(rt.find("reset-download-settings-dialog").is_none());
-    assert_eq!(rt.state.settings, expected);
+    click_key(&mut harness, "reset-download-settings");
+    assert!(asks(&harness, title));
+    assert_eq!(harness.app.settings, expected, "nothing changes before the answer");
+    button(&mut harness, "Cancel");
+    assert!(!asks(&harness, title));
+    assert_eq!(harness.app.settings, expected);
+    click_key(&mut harness, "reset-download-settings");
+    harness.key(Key::Escape);
+    harness.advance(Duration::from_millis(500));
+    assert!(!asks(&harness, title));
+    assert_eq!(harness.app.settings, expected);
 
-    tap(&mut rt, "reset-download-settings");
-    tap(&mut rt, "confirm-reset-download-settings");
+    click_key(&mut harness, "reset-download-settings");
+    button(&mut harness, "Reset to Default");
     expected.output = defaults.output;
     expected.layout = defaults.layout;
     expected.auto_tag = defaults.auto_tag;
-    assert_eq!(rt.state.settings, expected);
-    assert!(rt.find("reset-download-settings-dialog").is_none());
-    assert!(rt.find("reset-download-settings").is_none());
+    assert_eq!(harness.app.settings, expected);
+    assert!(!asks(&harness, title));
+    assert!(!offers(&mut harness, "reset-download-settings"));
+    assert_eq!((chosen(&harness, "File Name"), chosen(&harness, "Folder Organization")), ("Keep Original".into(), "Single Folder".into()));
 
-    tap(&mut rt, "reset-appearance");
+    open(&mut harness, "appearance");
+    click_key(&mut harness, "reset-appearance");
     expected.theme_preset = defaults.theme_preset;
     expected.theme = defaults.theme;
-    assert_eq!(rt.state.settings, expected);
-    assert!(rt.find("reset-appearance").is_none());
+    assert_eq!(harness.app.settings, expected);
+    assert!(!offers(&mut harness, "reset-appearance"));
 
-    tap(&mut rt, "reset-default-extensions");
+    open(&mut harness, "defaults");
+    assert_eq!(chosen(&harness, "Qobuz"), "Zeus");
+    click_key(&mut harness, "reset-default-extensions");
     expected.preferred.clear();
-    assert_eq!(rt.state.settings, expected);
-    assert!(rt.find("reset-default-extensions").is_none());
+    assert_eq!(harness.app.settings, expected);
+    assert!(!offers(&mut harness, "reset-default-extensions"));
+    assert_eq!(chosen(&harness, "Qobuz"), "Automatic");
 
-    tap(&mut rt, "reset-queue");
+    open(&mut harness, "queue");
+    click_key(&mut harness, "reset-queue");
     expected.max_concurrent_jobs = defaults.max_concurrent_jobs;
-    assert_eq!(rt.state.settings, expected);
-    assert!(rt.find("reset-queue").is_none());
+    assert_eq!(harness.app.settings, expected);
+    assert!(!offers(&mut harness, "reset-queue"));
 }
 
 #[test]
-fn light_theme_log_box_has_distinct_surface_and_bulk_queue_controls_work() {
-    let mut rt = runtime(fixtures::light);
-    let log_id = rt.state.jobs.iter().find(|j| !j.log.is_empty()).unwrap().id;
-    rt.state.toggle_log(log_id);
-    rt.invalidate();
-    rt.frame(0.0);
-    let elements = rt.elements();
-    let card = elements.iter().find(|el| el.key.as_deref() == Some(&format!("job-{log_id}"))).unwrap();
-    let log_box = elements.iter().find(|el| el.key.as_deref() == Some(&format!("log-view-{log_id}"))).unwrap();
-    assert_ne!(card.fill, log_box.fill, "light-mode log box must contrast with its card");
-
-    // The dialog defaults to keeping the queue running.
-    assert!(rt.find("cancel-all").is_some());
-    assert!(rt.find("retry-failed").is_some());
-    tap(&mut rt, "cancel-all");
-    assert_eq!(rt.state.confirm_action, Some(crate::app::ConfirmAction::CancelAll));
-    assert!(rt.elements().iter().any(|el| el.key.as_deref() == Some("keep-downloading") && el.focused));
-    assert!(rt.elements().iter().any(|el| el.key.as_deref() == Some("cancel-all-counts")
-        && el.text.as_deref() == Some("3 jobs will be canceled (1 active, 2 queued).")));
-    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.state.confirm_action.is_none());
-    assert_eq!(rt.state.jobs.iter().filter(|j| j.status == Status::Queued).count(), 2);
-    tap(&mut rt, "cancel-all");
-    tap(&mut rt, "confirm-cancel-all");
-    assert!(rt.state.confirm_action.is_none());
-    assert!(rt.state.jobs.iter().all(|j| j.status != Status::Queued && j.status != Status::Choosing));
-    tap(&mut rt, "retry-failed");
-    assert!(rt.state.jobs.iter().any(|j| j.status == Status::Queued));
+fn every_change_of_a_section_offers_its_reset_and_is_taken_back() {
+    type Change = fn(&mut store::Settings);
+    let sections: [(&str, &str, &[Change]); 5] = [
+        ("downloads", "reset-download-settings", &[
+            |s| s.output = "C:/Music".into(),
+            |s| s.layout.filename = Filename::TitleArtist,
+            |s| s.layout.folders = Folders::Artist,
+            |s| s.auto_tag = true,
+            |s| s.lyrics.provider = Some("lrclib".into()),
+            |s| s.lyrics.embed = true,
+            |s| s.finishing.gain = crate::finishing::Gain::Track,
+            |s| s.finishing.cover_side = Some(800),
+        ]),
+        ("appearance", "reset-appearance", &[|s| s.theme = Theme::Dark, |s| s.theme_preset = crate::preset::ThemePreset::Stone]),
+        ("defaults", "reset-default-extensions", &[|s| _ = s.preferred.insert("tidal".into(), "nereus".into())]),
+        ("helpers", "reset-helpers", &[|s| s.helpers.ffmpeg_dir = Some("C:/Tools".into()), |s| s.helpers.browser_executable = Some("C:/Tools/chrome.exe".into())]),
+        ("queue", "reset-queue", &[
+            |s| s.max_concurrent_jobs = 2,
+            |s| s.resume_queue_on_start = true,
+            |s| s.resolver_failover = false,
+            |s| s.downloader_failover = true,
+            |s| s.retry_limit = 5,
+            |s| s.job_timeout_seconds = 60,
+            |s| s.destination_services = vec!["qobuz".into()],
+            |s| s.force_destination = true,
+        ]),
+    ];
+    for (id, reset, changes) in sections {
+        let mut harness = section(fixtures::settings, id);
+        let mut defaults = store::Settings::default();
+        defaults.options.insert("nereus/quality".into(), "high".into());
+        for (index, change) in changes.iter().enumerate() {
+            harness.app.settings = defaults.clone();
+            assert!(!offers(&mut harness, reset), "{id}: nothing to reset");
+            change(&mut harness.app.settings);
+            assert!(offers(&mut harness, reset), "{id}: change {index} offers no reset");
+            click_key(&mut harness, reset);
+            if id == "downloads" {
+                button(&mut harness, "Reset to Default");
+            }
+            assert!(harness.app.settings == defaults, "{id}: change {index} is not taken back");
+        }
+    }
 }
 
 #[test]
-fn undo_toast_restores_cleared_history_and_finished_jobs_and_remove_requires_confirm() {
-    let mut rt = runtime(fixtures::library);
-    let original_len = rt.state.history.len();
-    tap(&mut rt, "clear-history");
-    assert!(rt.state.history.is_empty());
-    assert!(rt.state.undo.is_some());
-    assert!(rt.find("info").is_some());
-    rt.state.undo_last();
-    rt.invalidate();
-    rt.frame(0.0);
-    assert_eq!(rt.state.history.len(), original_len);
-
-    let mut q = runtime(fixtures::queue);
-    let original_jobs = q.state.jobs.len();
-    tap(&mut q, "queue-more");
-    tap(&mut q, "queue-actions-item2");
-    assert!(q.state.jobs.len() < original_jobs);
-    assert!(q.state.undo.is_some());
-    q.state.undo_last();
-    assert_eq!(q.state.jobs.len(), original_jobs);
-
-    let mut exts = runtime(fixtures::extensions_page);
-    exts.state.link = Some(crate::app::Link::new(std::sync::Arc::new(|| {})));
-    exts.invalidate();
-    exts.frame(0.0);
-    tap(&mut exts, "remove-hermes");
-    assert_eq!(exts.state.confirm_action, Some(crate::app::ConfirmAction::RemoveExtension("hermes".into())));
-    assert!(!exts.state.removing.contains("hermes"), "first click arms removal without deleting");
-    tap(&mut exts, "remove-hermes");
-    assert!(exts.state.removing.contains("hermes"));
-}
-
-#[test]
-fn settings_defaults_stay_visible_during_transient_outage_and_show_layout_preview() {
-    let mut rt = runtime_at(fixtures::settings, (1080.0, 820.0));
-    rt.state.extension_status.insert("apollo".into(), store::ExtensionStatus::Services(Vec::new()));
-    rt.state.extension_status.insert("athena".into(), store::ExtensionStatus::Services(Vec::new()));
-    rt.state.extension_status.insert("zeus".into(), store::ExtensionStatus::Services(Vec::new()));
-    rt.invalidate();
-    rt.frame(0.0);
-    assert!(rt.find("setting-default-tidal").is_some(), "offline status must not hide default pickers");
-    assert!(rt.find("layout-preview").is_some());
-    assert!(rt.find("refresh-tools").is_some());
-
-    tap(&mut rt, "default-tidal");
-    assert!(rt.find("option-2").is_none());
-    tap(&mut rt, "option-1");
-    assert_eq!(rt.state.settings.preferred.get("tidal").map(String::as_str), Some("nereus"));
-}
-
-#[test]
-fn dark_theme_cards_lift_above_the_page_and_nested_panels_recess() {
-    let rt = runtime(fixtures::choose);
-    let elements = rt.elements();
-    let window = elements.iter().find(|el| el.key.as_deref() == Some("window")).unwrap();
-    let card = elements.iter().find(|el| el.key.as_deref() == Some("job-1")).unwrap();
-    let panel = elements.iter().find(|el| el.key.as_deref() == Some("choices-panel-1")).unwrap();
-    assert_ne!(window.fill, card.fill, "dark-mode cards must be distinct from the page");
-    assert_ne!(card.fill, panel.fill, "nested choice panel must be distinct from its parent card");
-    assert_eq!(panel.fill, window.fill, "nested choice panel recesses to page depth");
-}
-
-#[test]
-fn global_keyboard_shortcuts_switch_pages_and_escape_dismisses_panels() {
-    use rune::{Key, KeyEvent, Mods};
-    let mut rt = runtime(fixtures::home);
-    rt.on_key = Some(crate::on_key);
-    let send = |rt: &mut Runtime<App>, key: Key| {
-        let cmd = matches!(key, Key::Command(_));
-        rt.key(KeyEvent { key, mods: Mods { cmd, ..Mods::default() } });
-        rt.frame(1.0 / 60.0);
+fn every_change_is_saved_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let mut harness = section(fixtures::lyrics_settings, "downloads");
+    connect(&mut harness, root.path());
+    for (list, option) in [
+        ("filename", "Title - Artist"),
+        ("folders", "Album Artist / Album"),
+        ("auto-lyrics", "Musixmatch"),
+        ("gain", crate::finishing::Gain::ALL[1].1),
+        ("cover-side", crate::finishing::COVER_SIDES[1].1),
+    ] {
+        let before = harness.app.settings.clone();
+        pick(&mut harness, list, option);
+        assert!(harness.app.settings != before, "{list} changes nothing");
+        assert_saved(&mut harness, list);
+    }
+    let press = |harness: &mut Harness<App>, key: &str| {
+        let before = harness.app.settings.clone();
+        click_key(harness, key);
+        assert!(harness.app.settings != before, "{key} changes nothing");
+        assert_saved(harness, key);
     };
-    send(&mut rt, Key::Command('2'));
-    assert_eq!(rt.state.page, Page::Catalog);
-    send(&mut rt, Key::Command('3'));
-    assert_eq!(rt.state.page, Page::Library);
-    send(&mut rt, Key::Command('4'));
-    assert_eq!(rt.state.page, Page::Extensions);
-    send(&mut rt, Key::Command('5'));
-    assert_eq!(rt.state.page, Page::Settings);
-    send(&mut rt, Key::Command('l'));
-    assert_eq!(rt.state.page, Page::Downloads);
-
-    // Move off the focused text input, then verify Escape dismisses armed confirmations and panels.
-    send(&mut rt, Key::Command('4'));
-    rt.state.confirm_action = Some(crate::app::ConfirmAction::CancelAll);
-    send(&mut rt, Key::Escape);
-    assert!(rt.state.confirm_action.is_none());
-
-    rt.state.extension_settings = Some("nereus".into());
-    send(&mut rt, Key::Escape);
-    assert!(rt.state.extension_settings.is_none());
-
-    let mut queue = runtime(fixtures::queue);
-    queue.on_key = Some(crate::on_key);
-    tap(&mut queue, "queue-more");
-    assert!(queue.state.queue_menu_open);
-    send(&mut queue, Key::Escape);
-    assert!(!queue.state.queue_menu_open);
-    assert!(queue.elements().iter().any(|el| el.key.as_deref() == Some("queue-more") && el.focused));
-}
-
-#[test]
-fn library_filters_by_service_sorts_tracks_and_displays_sidecars() {
-    let mut rt = runtime(|s| {
-        fixtures::library(s);
-        s.history[0].title = "Zebra".into();
-        s.history[1].title = "Alpha".into();
-        s.history[0].artist = "Beta".into();
-        s.history[1].artist = "Aaron".into();
-        s.history[0].files = vec!["C:/Music/Zebra.flac".into()];
-        s.history[1].files = vec!["C:/Music/Alpha.flac".into()];
-        let first_file = s.history[0].main_file().unwrap().to_owned();
-        let second_file = s.history[1].main_file().unwrap().to_owned();
-        s.library_files.insert(first_file, crate::library::SidecarInfo {
-            exists: true,
-            sidecars: vec![("LRC".into(), "C:/Music/Zebra.lrc".into()), ("Meta".into(), "C:/Music/Zebra.json".into())],
-        });
-        s.library_files.insert(second_file, crate::library::SidecarInfo {
-            exists: false,
-            sidecars: Vec::new(),
-        });
-    });
-    assert!(rt.find("sidecar-0-lrc").is_some());
-    assert!(rt.find("sidecar-0-meta").is_some());
-    assert!(rt.find("missing-entry-1").is_some());
-
-    // Service filter narrows the visible entries.
-    tap(&mut rt, "library-filter-tidal");
-    assert_eq!(rt.state.filtered_history().len(), 1);
-    tap(&mut rt, "library-filter-all");
-    assert_eq!(rt.state.filtered_history().len(), 4);
-
-    // Sort by Title puts "Alpha" first.
-    tap(&mut rt, "library-sort/segment1");
-    assert_eq!(rt.state.library_sort, crate::app::LibrarySort::Title);
-    assert_eq!(rt.state.filtered_history()[0].1.title, "Alpha");
-
-    // Sort by Artist puts "Aaron" first.
-    tap(&mut rt, "library-sort/segment2");
-    assert_eq!(rt.state.library_sort, crate::app::LibrarySort::Artist);
-    assert_eq!(rt.state.filtered_history()[0].1.artist, "Aaron");
-}
-
-#[test]
-fn queue_pause_copy_failed_batch_summary_and_duplicate_hint() {
-    let mut rt = runtime(fixtures::queue);
-    // Pause / Resume queue toggles state and shows indicator badge.
-    assert!(rt.find("toggle-pause").is_some());
-    tap(&mut rt, "toggle-pause");
-    assert!(rt.state.queue_paused);
-    assert!(rt.find("queue-paused-badge").is_some());
-    tap(&mut rt, "toggle-pause");
-    assert!(!rt.state.queue_paused);
-    assert!(rt.find("queue-paused-badge").is_none());
-
-    // Copy Failed Links copies failed job URLs and shows a success toast.
-    tap(&mut rt, "queue-more");
-    assert!(rt.elements().iter().any(|el| el.key.as_deref() == Some("queue-actions-item0")
-        && el.label.as_deref() == Some("Copy Failed Links")));
-    tap(&mut rt, "queue-actions-item0");
-    assert!(rt.state.info.as_ref().is_some_and(|n| n.message.contains("Copied 1 failed link")));
-
-    // Multi-link batch summary + non-blocking duplicate hint.
-    rt.state.history[0].url = "https://tidal.com/track/441821360".into();
-    rt.state.url = rune::TextEdit::new("https://tidal.com/track/441821360 https://www.deezer.com/track/3412534581");
-    rt.invalidate();
-    rt.frame(0.0);
-    assert!(rt.find("batch-summary").is_some());
-    assert!(rt.find("duplicate-hint").is_some());
-
-    // Queue status filter chips narrow visible jobs, and copy-log works.
-    assert!(rt.find("queue-filter-failed").is_some());
-    tap(&mut rt, "queue-filter-failed");
-    for _ in 0..30 {
-        rt.frame(1.0 / 60.0);
+    for key in ["disc-folders", "cover-file", "auto-tag", "embed-lyrics"] {
+        press(&mut harness, key);
     }
-    assert_eq!(rt.state.queue_filter, crate::app::QueueFilter::Failed);
-    assert!(rt.find("job-5").is_some());
-    assert!(rt.find("job-1").is_none());
-    assert!(rt.find("copy-log-5").is_some());
-    tap(&mut rt, "copy-log-5");
-    assert!(rt.state.info.as_ref().is_some_and(|n| n.message.contains("Copied job log")));
-    tap(&mut rt, "queue-filter-all");
-    assert!(rt.find("job-1").is_some());
-}
+    click_key(&mut harness, "change-output");
+    answer_dialog(&mut harness, &[root.path().join("Music")]);
+    assert_eq!(harness.app.settings.output, root.path().join("Music"));
+    assert_saved(&mut harness, "the download folder");
+    pick(&mut harness, "filename", "Custom Template");
+    assert_saved(&mut harness, "the custom template");
+    harness.app.template_draft = crate::compat::TextEdit::new("{artist}/{title}");
+    harness.frame();
+    press(&mut harness, "apply-template");
+    click_key(&mut harness, "reset-download-settings");
+    button(&mut harness, "Reset to Default");
+    assert_saved(&mut harness, "the reset of Downloads");
 
-#[test]
-fn settings_concurrency_and_cover_cache_controls_update_state() {
-    let mut rt = runtime_at(fixtures::settings, (1280.0, 960.0));
-    assert_eq!(rt.state.settings.max_concurrent_jobs, 1);
-    rt.wheel(760.0, 520.0, -2000.0);
-    rt.frame(1.0 / 60.0);
-    tap(&mut rt, "concurrent-jobs/segment2");
-    assert_eq!(rt.state.settings.max_concurrent_jobs, 3);
+    open(&mut harness, "appearance");
+    for key in ["theme/segment2", "theme-preset-stone", "reset-appearance"] {
+        press(&mut harness, key);
+    }
+    open(&mut harness, "defaults");
+    pick(&mut harness, "default-tidal", "Nereus");
+    assert_saved(&mut harness, "a default extension");
+    press(&mut harness, "reset-default-extensions");
 
-    assert!(rt.find("clear-cover-cache").is_some());
-    tap(&mut rt, "clear-cover-cache");
-    assert!(rt.state.info.as_ref().is_some_and(|n| n.message.contains("cover artwork")));
-}
-
-#[test]
-fn fixture_manifests_have_unique_extension_ids() {
-    let ids: std::collections::BTreeSet<_> = fixtures::MANIFESTS
-        .iter()
-        .map(|json| crate::extensions::parse_manifest(&json.to_string()).unwrap().id)
-        .collect();
-    assert_eq!(ids.len(), fixtures::MANIFESTS.len());
-}
-
-#[test]
-fn opacity_roles_follow_the_palette_without_moving_the_drop_target() {
-    for preset in ThemePreset::ALL {
-        for dark in [false, true] {
-            let mut state = App::default();
-            fixtures::extensions_empty(&mut state);
-            state.settings.theme_preset = preset;
-            state.settings.theme = if dark { crate::store::Theme::Dark } else { crate::store::Theme::Light };
-            let k = theme::kit(preset, dark);
-            let mut rt = Runtime::new(state, view, (1080.0, 820.0), rune::Env { system_dark: dark, scale: 1.0 });
-            rt.frame(0.0);
-            let bounds = rt.presented("drop-zone").unwrap().0;
-            let fill = |rt: &Runtime<App>| rt.elements().into_iter()
-                .find(|el| el.key.as_deref() == Some("drop-zone")).unwrap().fill;
-            assert_eq!(fill(&rt), k.c.bg_base);
-
-            rt.state.drop_over = true;
-            rt.invalidate();
-            rt.frame(1.0);
-            assert_eq!(fill(&rt), k.c.layer_04.alpha(0.35), "{preset:?}, dark={dark}");
-            assert_eq!(rt.presented("drop-zone").unwrap().0, bounds);
-            assert!(rt.find("drop-overlay").is_none(), "empty target stays unobscured");
-
-            rt.state.drop_over = false;
-            rt.invalidate();
-            rt.frame(1.0);
-            assert_eq!(fill(&rt), k.c.bg_base);
-            assert_eq!(rt.presented("drop-zone").unwrap().0, bounds);
-        }
+    open(&mut harness, "queue");
+    pick(&mut harness, "resolved-destination", "Qobuz");
+    assert_saved(&mut harness, "the service after resolving");
+    for key in [
+        "concurrent-jobs/segment2",
+        "queue-startup",
+        "destination-fallback-tidal",
+        "force-destination",
+        "resolver-failover",
+        "downloader-failover",
+        "retry-limit/segment4",
+        "reset-queue",
+    ] {
+        press(&mut harness, key);
     }
 }
 
 #[test]
-fn custom_pickers_and_selectable_cards_expose_astryx_accessibility_and_target_sizes() {
-    fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-        if node.get("key").and_then(|v| v.as_str()) == Some(key) {
-            return Some(node);
-        }
-        node.get("children")?.as_array()?.iter().find_map(|child| find_a11y(child, key))
-    }
-
-    let mut settings = runtime_at(fixtures::settings, (1080.0, 820.0));
-    let tree = settings.accessibility_json();
-    assert_eq!(find_a11y(&tree, "theme").and_then(|n| n.get("name")).and_then(|v| v.as_str()), Some("Color Mode"));
-    assert_eq!(find_a11y(&tree, "theme-presets").and_then(|n| n.get("name")).and_then(|v| v.as_str()), Some("Theme"));
-    assert_eq!(find_a11y(&tree, "default-tidal").and_then(|n| n.get("name")).and_then(|v| v.as_str()), Some("Tidal"));
-
-    tap(&mut settings, "theme-preset-stone");
-    let tree = settings.accessibility_json();
-    let stone = find_a11y(&tree, "theme-preset-stone").unwrap();
-    assert_eq!(stone.get("name").and_then(|v| v.as_str()), Some("Stone"));
-    assert!(stone.get("states").and_then(|v| v.as_array()).is_some_and(|s| s.iter().any(|v| v.as_str() == Some("checked"))));
-
-    tap(&mut settings, "default-tidal");
-    tap(&mut settings, "option-2");
-    let tree = settings.accessibility_json();
-    let tidal = find_a11y(&tree, "default-tidal").expect("Tidal dropdown");
-    assert_eq!(tidal.get("value").and_then(|v| v.as_str()), Some("Nereus"));
-
-    tap(&mut settings, "default-tidal");
-    let tree = settings.accessibility_json();
-    let list = find_a11y(&tree, "default-tidal-list").expect("Tidal dropdown list");
-    let picked = find_a11y(list, "option-2").expect("selected option");
-    assert_eq!(picked.get("name").and_then(|v| v.as_str()), Some("Nereus"));
-    assert!(picked.get("states").and_then(|v| v.as_array()).is_some_and(|s| s.iter().any(|v| v.as_str() == Some("selected"))));
-
-    // Selectable track card in Catalog Feed exposes checked state and 28px scroll buttons.
-    let mut feed = runtime(fixtures::catalog_feed);
-    let ([_, _, prev_w, prev_h], _) = feed.presented("catalog-shelf-0-prev").unwrap();
-    assert_eq!((prev_w, prev_h), (28.0, 28.0));
-    tap(&mut feed, "catalog-feed-item-0-0");
-    let feed_tree = feed.accessibility_json();
-    let card = find_a11y(&feed_tree, "catalog-feed-item-0-0").expect("selected feed card");
-    assert!(card.get("states").and_then(|v| v.as_array()).is_some_and(|s| s.iter().any(|v| v.as_str() == Some("checked"))));
-
-    // Small filter buttons use Astryx sm height (28px).
-    let library = runtime(fixtures::library);
-    let ([_, _, _, filter_h], _) = library.presented("library-filter-all").unwrap();
-    assert_eq!(filter_h, 28.0);
+fn the_keyboard_goes_on_from_the_download_folder_after_a_reset() {
+    let mut harness = section(fixtures::settings_customized, "downloads");
+    click_key(&mut harness, "reset-download-settings");
+    button(&mut harness, "Reset to Default");
+    assert!(!offers(&mut harness, "reset-download-settings"));
+    assert_eq!(harness.focused().and_then(|focused| focused.name().map(str::to_owned)).as_deref(), Some("Change…"));
 }
 
 #[test]
-fn astryx_metrics_preserve_control_geometry_across_presets_and_modes() {
-    for preset in ThemePreset::ALL {
-        for dark in [false, true] {
-            let scene = |setup: fn(&mut App)| {
-                let mut state = App::default();
-                setup(&mut state);
-                state.settings.theme_preset = preset;
-                state.settings.theme = if dark { crate::store::Theme::Dark } else { crate::store::Theme::Light };
-                let mut rt = Runtime::new(state, view, (1280.0, 820.0), rune::Env { system_dark: dark, scale: 1.0 });
-                rt.frame(0.0);
-                rt
-            };
-            let height = |rt: &Runtime<App>, key: &str, expected: f32| {
-                let ([_, _, _, actual], _) = rt.presented(key).unwrap_or_else(|| panic!("{preset:?}, dark={dark}: {key}"));
-                assert_eq!(actual, expected, "{preset:?}, dark={dark}: {key}");
-            };
+fn concurrent_downloads_and_the_cover_cache_have_controls() {
+    let mut harness = section(fixtures::settings, "queue");
+    assert_eq!(harness.app.settings.max_concurrent_jobs, 1);
+    click_key(&mut harness, "concurrent-jobs/segment2");
+    assert_eq!(harness.app.settings.max_concurrent_jobs, 3);
 
-            let queue = scene(fixtures::queue);
-            height(&queue, "url", 36.0);
-            height(&queue, "download", 36.0);
-            height(&queue, "cancel-all", 32.0);
-            height(&queue, "toggle-pause", 28.0);
-            height(&queue, "nav-downloads", 36.0);
-            let ([_, _, logo_width, logo_height], _) = queue.presented("logo").unwrap();
-            assert_eq!((logo_width, logo_height), (32.0, 32.0));
-            let ([content_x, _, _, _], _) = queue.presented("content").unwrap();
-            assert_eq!(content_x, 233.0, "232 px sidebar plus its divider");
-            let elements = queue.elements();
-            let track = elements.iter().find(|el| el.path.ends_with("/progress-1/track")).unwrap();
-            assert_eq!((track.target[3], track.radius), (8.0, 4.0));
+    open(&mut harness, "storage");
+    click_key(&mut harness, "clear-cover-cache");
+    assert!(harness.app.info.as_ref().is_some_and(|note| note.message.contains("cover artwork")));
+    assert!(shows(&harness, "Cleaned unused cached cover artwork."), "a message says it is done");
 
-            let library = scene(fixtures::library);
-            height(&library, "search", 32.0);
-            height(&library, "clear-history", 32.0);
-            height(&library, "library-filter-all", 28.0);
-            height(&library, "play-entry-0", 28.0);
-            height(&library, "library-sort", 28.0);
-
-            let catalog = scene(fixtures::catalog_results);
-            height(&catalog, "catalog-input", 36.0);
-            height(&catalog, "catalog-submit", 36.0);
-            let ([_, _, art_width, art_height], _) = catalog.presented("catalog-artwork-0").unwrap();
-            assert_eq!((art_width, art_height), (44.0, 44.0));
-
-            let settings = scene(fixtures::settings);
-            height(&settings, "theme-preset-neutral", 30.0);
-            height(&settings, "default-tidal", 32.0);
-            height(&settings, "project-spotbye", 30.0);
-
-            let mut tagging = scene(fixtures::auto_tag_available_settings);
-            let switch_shape = |rt: &Runtime<App>| {
-                let elements = rt.elements();
-                let track = elements.iter().find(|el| el.path.ends_with("/auto-tag/track")).unwrap();
-                let thumb = elements.iter().find(|el| el.path.ends_with("/auto-tag/track/thumb")).unwrap();
-                assert_eq!((track.target[2], track.target[3], track.radius), (40.0, 24.0, 12.0));
-                (thumb.target[2], thumb.target[3], thumb.target[0] - track.target[0], thumb.target[1] - track.target[1])
-            };
-            assert_eq!(switch_shape(&tagging), (16.0, 16.0, 4.0, 4.0));
-            tap(&mut tagging, "auto-tag");
-            assert!(tagging.state.settings.auto_tag);
-            assert_eq!(switch_shape(&tagging), (20.0, 20.0, 18.0, 2.0));
-
-            let dialog = scene(fixtures::queue_cancel_confirmation);
-            let elements = dialog.elements();
-            let panel = elements.iter().find(|el| el.key.as_deref() == Some("cancel-all-dialog")).unwrap();
-            let title = elements.iter().find(|el| el.text.as_deref() == Some("Cancel all jobs?")).unwrap();
-            assert_eq!(panel.target[2], 416.0);
-            assert_eq!(title.target[0] - panel.target[0], 16.0);
-
-            let mut choose = scene(fixtures::choose);
-            height(&choose, "choose-1-0", 28.0);
-            tap(&mut choose, "choose-1-0");
-            assert_ne!(choose.state.jobs[0].status, crate::jobs::Status::Choosing);
-        }
-    }
+    let tracks = harness.app.history.len();
+    assert!(shows(&harness, &format!("{tracks} tracks in the Library.")));
+    click_key(&mut harness, "settings-clear-history");
+    assert!(harness.app.history.is_empty() && !offers(&mut harness, "settings-clear-history"));
+    button(&mut harness, "Undo");
+    assert_eq!(harness.app.history.len(), tracks);
 }
 
 #[test]
-fn automation_settings_and_close_dialog_keep_the_users_decisions() {
-    let mut rt=runtime_at(fixtures::settings_automation,(1080.0,3000.0));
-    tap(&mut rt,"destination-fallback-deezer");
-    assert_eq!(rt.state.settings.destination_services,["qobuz","tidal"]);
-    tap(&mut rt,"destination-fallback-amazon");
-    assert_eq!(rt.state.settings.destination_services,["qobuz","tidal","amazon"]);
-    tap(&mut rt,"downloader-failover");assert!(!rt.state.settings.downloader_failover);
-    tap(&mut rt,"force-destination");assert!(!rt.state.settings.force_destination);
-    let mut close=runtime(fixtures::queue_close);
-    assert!(close.find("save-exit").is_some());tap(&mut close,"keep-downloading");
-    assert!(close.state.confirm_action.is_none());assert_eq!(close.state.jobs.len(),5);
-    let mut cleanup=runtime(fixtures::queue_cleanup);
-    tap(&mut cleanup,"confirm-clear-unsuccessful");assert_eq!(cleanup.state.jobs.len(),4);
-    cleanup.state.undo_last();assert_eq!(cleanup.state.jobs.len(),5);
+fn alternative_services_keep_the_order_of_the_clicks() {
+    let mut harness = section(fixtures::settings_automation, "queue");
+    let named = |harness: &Harness<App>, name: &str| harness.find(Role::Button, name).is_some();
+    assert_eq!(chosen(&harness, "Service After Resolving"), "Qobuz");
+    assert!(named(&harness, "1. Qobuz") && named(&harness, "2. Tidal") && named(&harness, "3. Deezer"));
+    assert!(!offers(&mut harness, "destination-fallback-qobuz"), "the chosen service is not an alternative");
+    click_key(&mut harness, "destination-fallback-deezer");
+    assert_eq!(harness.app.settings.destination_services, ["qobuz", "tidal"]);
+    assert!(named(&harness, "Deezer"));
+    click_key(&mut harness, "destination-fallback-amazon");
+    assert_eq!(harness.app.settings.destination_services, ["qobuz", "tidal", "amazon"]);
+    assert!(named(&harness, "3. Amazon Music"));
+
+    click_key(&mut harness, "downloader-failover");
+    assert!(!harness.app.settings.downloader_failover && !is_on(&harness, "Try Another Downloader"));
+    click_key(&mut harness, "force-destination");
+    assert!(!harness.app.settings.force_destination && !is_on(&harness, "Resolve All Links to Selected Service"));
+}
+
+#[test]
+fn the_exit_and_cleanup_dialogs_keep_the_users_decisions() {
+    let mut harness = self::harness(fixtures::queue_close);
+    harness.advance(Duration::from_millis(500));
+    assert!(harness.find(Role::Button, "Save and Exit").is_some());
+    button(&mut harness, "Keep App Open");
+    assert!(harness.app.confirm_action.is_none());
+    assert_eq!(harness.app.jobs.len(), 5, "the queue stays as it was");
+
+    let mut harness = self::harness(fixtures::queue_cleanup);
+    harness.advance(Duration::from_millis(500));
+    button(&mut harness, "Keep Jobs");
+    assert!(harness.app.confirm_action.is_none());
+    assert_eq!(harness.app.jobs.len(), 5);
+
+    let mut harness = self::harness(fixtures::queue_cleanup);
+    harness.advance(Duration::from_millis(500));
+    button(&mut harness, "Remove Jobs");
+    assert!(harness.app.confirm_action.is_none());
+    assert_eq!(harness.app.jobs.len(), 4);
+    button(&mut harness, "Undo");
+    assert_eq!(harness.app.jobs.len(), 5, "Undo brings the removed job back");
 }

@@ -5,7 +5,7 @@ use crate::{
     runner,
 };
 use metaflac::Tag;
-use rune::{FileDialogOptions, Tx};
+use crate::compat::{FileDialogOptions, Tx};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -232,7 +232,7 @@ impl App {
         }
         self.refresh_library_files();
         let skipped = scan.skipped + before - added;
-        let summary = format!("Added {added} tracks · {skipped} already in Library");
+        let summary = format!("Added {added} Track{} · {skipped} Already in Library", if added == 1 { "" } else { "s" });
         if scan.unreadable > 0 {
             self.warn(format!("{summary} · {} unreadable", scan.unreadable));
         } else {
@@ -246,7 +246,7 @@ impl App {
             directory: Some(self.settings.output.clone()),
             ..Default::default()
         }
-        .filter("FLAC audio", &["flac"]);
+        .filter("FLAC Audio", &["flac"]);
         tx.open_file(options, move |s: &mut App, result, _| match result {
             Ok(Some(file)) => {
                 let paths = s.paths.clone();

@@ -2,7 +2,7 @@
 
 use crate::{app::{App, Msg, Page}, extensions::{self, Fill}, library, protocol, runner::{self, JobEvent, JobHandle}, store::Installed};
 use reqwest::{Url, blocking::Client};
-use rune::{Image, TextEdit};
+use crate::compat::{Image, TextEdit};
 use serde::Deserialize;
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::{Arc, LazyLock}, time::Duration};
 
@@ -12,7 +12,8 @@ const DEFAULT_CATALOG_PROVIDER: &str = "spotify-web";
 const ARTWORK_WORKERS: usize = 6;
 const ARTWORK_CACHE: usize = 192;
 const ARTWORK_BYTES: u64 = 2 << 20;
-const MAX_TRAIL: usize = 20;
+/// How many earlier views keep their results; older ones load again when shown.
+const MAX_KEPT_RESULTS: usize = 20;
 const MAX_CATALOG_ITEMS: usize = 10000;
 const MAX_FEED_SECTIONS: usize = 32;
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(45);
@@ -82,6 +83,16 @@ pub struct FeedSection {
 }
 
 impl ResultPage {
+    /// The kinds on the page, in the order it shows them.
+    pub fn kinds(&self) -> impl Iterator<Item = Kind> + '_ {
+        [Kind::Track, Kind::Album, Kind::Playlist, Kind::Artist].into_iter().filter(|kind| self.items.iter().any(|item| item.kind == *kind))
+    }
+
+    /// The page's own cover, or its first item's.
+    pub fn cover(&self) -> Option<String> {
+        self.artwork.clone().or_else(|| self.items.iter().find_map(|item| item.artwork.clone()))
+    }
+
     fn validate_sections(&mut self) {
         let items: BTreeSet<_> = self.items.iter().map(|item| item.url.as_str()).collect();
         self.sections.truncate(MAX_FEED_SECTIONS);
@@ -157,7 +168,18 @@ mod tests {
     }
 }
 
-#[derive(Clone)]
+/// The kind of page a catalog request brings, for placeholders of the same shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loading {
+    /// A provider's feed: shelves of cards.
+    Home,
+    /// Search results: track rows, then card grids.
+    Search,
+    /// A link: mostly a collection's track rows.
+    Open,
+}
+
+#[derive(Clone, PartialEq)]
 enum Query {
     Open(String),
     Search(String),
@@ -174,10 +196,19 @@ impl Query {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Request {
     provider: String,
     query: Query,
+}
+
+/// A feed, search or opened link the Catalog showed, for Back and Next. The one showing has its
+/// results in [`Catalog`].
+struct View {
+    request: Request,
+    input: String,
+    result: Option<ResultPage>,
+    selected: BTreeSet<String>,
 }
 
 struct OwnedProcess(JobHandle);
@@ -205,10 +236,15 @@ pub struct Catalog {
     pub provider: Option<String>,
     pub result: Option<ResultPage>,
     pub selected: BTreeSet<String>,
+    /// The one kind of result to show; every kind for `None`. Kept from one search to the next.
+    pub only: Option<Kind>,
     pub error: Option<String>,
     request: Option<Request>,
     last_failed: Option<(Request, Option<String>)>,
-    trail: Vec<(Request, ResultPage, BTreeSet<String>)>,
+    views: BTreeMap<u64, View>,
+    /// The view showing; 0 for none.
+    view: u64,
+    last_view: u64,
     pending: Option<Pending>,
     serial: u64,
     artwork: BTreeMap<String, Option<Image>>,
@@ -263,18 +299,20 @@ pub fn is_catalog_url(value: &str) -> bool {
 impl Catalog {
     pub(crate) fn fixture_collection(&mut self, url: &str) {
         self.input = TextEdit::new(url);
-        self.request = Some(Request { provider:self.provider.clone().unwrap_or_default(), query:Query::Open(url.into()) });
+        let request = Request { provider: self.provider.clone().unwrap_or_default(), query: Query::Open(url.into()) };
+        self.enter_view(&request);
+        self.request = Some(request);
     }
 
     pub fn select_provider(&mut self, id: String) {
         self.cancel();
+        self.leave_view();
         self.clear_artwork_queue();
         self.clear_failed_artwork();
         self.provider = Some(id);
         self.result = None;
         self.request = None;
         self.last_failed = None;
-        self.trail.clear();
         self.selected.clear();
         self.error = None;
     }
@@ -293,7 +331,10 @@ impl Catalog {
             self.selected.clear();
             self.error = None;
         }
-        self.trail.retain(|(req, _, _)| req.provider != id);
+        self.views.retain(|_, view| view.request.provider != id);
+        if !self.views.contains_key(&self.view) {
+            self.view = 0;
+        }
         if self.last_failed.as_ref().is_some_and(|(req, _)| req.provider == id) {
             self.last_failed = None;
         }
@@ -303,16 +344,64 @@ impl Catalog {
         self.pending.is_some()
     }
 
+    /// Turns the pretended request into a failed one, for a scene.
+    pub fn pretend_failure(&mut self, error: &str) {
+        if let Some(pending) = self.pending.take() {
+            self.last_failed = Some((pending.request, None));
+            self.error = Some(error.into());
+        }
+    }
+
+    /// Puts a request for `loading` in flight with no process behind it, for scenes.
+    pub fn pretend_loading(&mut self, provider: &str, loading: Loading) {
+        let query = match loading {
+            Loading::Home => Query::Home,
+            Loading::Search => Query::Search("Golden".into()),
+            Loading::Open => Query::Open("https://example.com/playlist/1".into()),
+        };
+        self.pending = Some(Pending {
+            id: 0,
+            request: Request { provider: provider.into(), query },
+            cursor: None,
+            append: false,
+            process: OwnedProcess(JobHandle::detached()),
+            result: None,
+            error: None,
+        });
+    }
+
+    /// What the request in flight shows once it is done, unless it adds to the current page.
+    pub fn loading(&self) -> Option<Loading> {
+        let pending = self.pending.as_ref().filter(|pending| !pending.append)?;
+        Some(match &pending.request.query {
+            query if query.is_home() => Loading::Home,
+            Query::Search(_) => Loading::Search,
+            _ => Loading::Open,
+        })
+    }
+
     pub fn showing_home(&self) -> bool {
         self.result.as_ref().is_some_and(|page| !page.sections.is_empty())
             || self.request.as_ref().is_some_and(|request| request.query.is_home())
     }
 
-    pub fn can_go_back(&self) -> bool {
-        !self.trail.is_empty()
-            || (self.result.is_some() && !self.showing_home())
-            || self.pending.as_ref().is_some_and(|pending| !pending.request.query.is_home())
-            || self.last_failed.as_ref().is_some_and(|(request, _)| !request.query.is_home())
+    /// The kind `page` is narrowed to: the chosen one, when the page has it among others.
+    pub fn only_on(&self, page: &ResultPage) -> Option<Kind> {
+        self.only.filter(|only| !self.showing_home() && page.kinds().count() > 1 && page.kinds().any(|kind| kind == *only))
+    }
+
+    pub fn view(&self) -> u64 {
+        self.view
+    }
+
+    pub fn has_view(&self, id: u64) -> bool {
+        self.views.contains_key(&id)
+    }
+
+    /// Drops the views Back and Next no longer reach.
+    pub fn keep_views(&mut self, used: &[u64]) {
+        let current = self.view;
+        self.views.retain(|id, _| *id == current || used.contains(id));
     }
 
     pub fn can_retry(&self) -> bool {
@@ -334,39 +423,50 @@ impl Catalog {
         }
     }
 
-    fn back(&mut self) -> bool {
+    /// Puts the results on screen away with their view, leaving none showing.
+    fn leave_view(&mut self) {
+        let id = std::mem::take(&mut self.view);
+        let Some(view) = self.views.get_mut(&id) else { return };
+        view.result = self.result.take();
+        view.selected = std::mem::take(&mut self.selected);
+        let kept: Vec<u64> = self.views.iter().filter(|(_, view)| view.result.is_some()).map(|(id, _)| *id).collect();
+        for id in kept.iter().take(kept.len().saturating_sub(MAX_KEPT_RESULTS)) {
+            if let Some(view) = self.views.get_mut(id) {
+                view.result = None;
+            }
+        }
+    }
+
+    /// Starts a view for `request`, unless it is the one showing.
+    fn enter_view(&mut self, request: &Request) {
+        if self.views.get(&self.view).is_some_and(|view| view.request == *request) {
+            return;
+        }
+        self.leave_view();
+        self.last_view += 1;
+        self.view = self.last_view;
+        let view = View { request: request.clone(), input: self.input.text.clone(), result: None, selected: BTreeSet::new() };
+        self.views.insert(self.view, view);
+    }
+
+    /// Shows an earlier view again. Returns its request when the results have to be loaded.
+    fn restore_view(&mut self, id: u64) -> Option<Request> {
         self.cancel();
         self.clear_artwork_queue();
         self.clear_failed_artwork();
-        if let Some((request, result, selected)) = self.trail.pop() {
-            self.provider = Some(request.provider.clone());
-            self.request = Some(request);
-            self.result = Some(result);
-            self.selected = selected;
-            self.last_failed = None;
-            self.error = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn save_page(&mut self) {
-        if self.request.is_some() && self.result.is_some() {
-            if self.trail.len() >= MAX_TRAIL {
-                self.trail.remove(0);
-            }
-            self.trail.push((self.request.take().unwrap(), self.result.take().unwrap(), std::mem::take(&mut self.selected)));
-        }
-    }
-
-    fn save_home(&mut self) {
-        if self.result.is_some() && self.showing_home() {
-            self.trail.clear();
-            self.save_page();
-        } else {
-            self.trail.truncate(usize::from(self.trail.first().is_some_and(|(request, _, _)| request.query.is_home())));
-        }
+        self.leave_view();
+        let view = self.views.get_mut(&id)?;
+        self.view = id;
+        self.input = TextEdit::new(&view.input);
+        self.provider = Some(view.request.provider.clone());
+        self.selected = std::mem::take(&mut view.selected);
+        self.result = view.result.take();
+        self.request = self.result.is_some().then(|| view.request.clone());
+        self.last_failed = None;
+        self.error = None;
+        self.shelf.updates = None;
+        self.shelf.cursors.clear();
+        self.result.is_none().then(|| view.request.clone())
     }
 
     pub fn artwork(&self, url: &str) -> Option<&Image> {
@@ -455,12 +555,14 @@ impl App {
         if self.page == Page::Catalog && self.loaded && self.importing == 0 && self.link.is_some()
             && !self.catalog.busy() && self.catalog.result.is_none()
             && matches!(self.catalog.error.as_deref(), None | Some(MISSING_CATALOG_EXTENSION))
-            && !self.catalog.can_go_back()
+            && self.catalog.last_failed.is_none()
         {
             self.start_catalog_home();
         }
     }
 
+    /// Moves to another platform: the words in the search field are searched there, and without
+    /// any, or with a link, its home feed shows.
     pub fn choose_catalog_provider(&mut self, id: String) {
         if self.catalog.provider.as_deref() == Some(id.as_str()) {
             let viewing_home = self.catalog.result.is_some() && self.catalog.showing_home();
@@ -469,20 +571,48 @@ impl App {
                 return;
             }
         }
+        let words = self.catalog.input.text.trim();
+        let search = !words.is_empty() && !words.contains("://") && self.importing == 0;
         self.catalog.select_provider(id);
+        if search {
+            self.submit_catalog();
+        }
         self.load_catalog_home_if_idle();
     }
 
     fn start_catalog_home(&mut self) {
         if let Some(provider) = self.chosen_catalog_provider().map(|p| p.manifest.id.clone()) {
-            self.catalog.trail.clear();
             self.start_catalog(Request { provider, query: Query::Home }, None);
         }
     }
 
-    pub fn back_in_catalog(&mut self) {
-        if !self.catalog.back() {
-            self.start_catalog_home();
+    /// Shows an earlier view, loading it again if its results are gone.
+    pub(crate) fn show_catalog_view(&mut self, id: u64) {
+        if id != self.catalog.view
+            && let Some(request) = self.catalog.restore_view(id)
+        {
+            self.start_catalog(request, None);
+        }
+        self.load_catalog_home_if_idle();
+    }
+
+    /// Shows the covers of saved tracks and collections that were saved without one, from the
+    /// results that just arrived.
+    pub(crate) fn complete_saved_artwork(&mut self) {
+        let Some(page) = &self.catalog.result else { return };
+        let url = self.catalog.collection_url();
+        let saved = &mut self.settings.saved;
+        let mut changed = false;
+        for bookmark in saved.later.iter_mut().chain(&mut saved.collections).filter(|bookmark| bookmark.artwork.is_none()) {
+            bookmark.artwork = if url == Some(bookmark.url.as_str()) {
+                page.cover()
+            } else {
+                page.items.iter().find(|item| item.url == bookmark.url).and_then(|item| item.artwork.clone().or_else(|| page.artwork.clone()))
+            };
+            changed |= bookmark.artwork.is_some();
+        }
+        if changed {
+            self.save_settings();
         }
     }
 
@@ -521,7 +651,6 @@ impl App {
         if input.contains("://") {
             self.open_catalog(input, false);
         } else if let Some(provider) = self.chosen_catalog_provider().map(|p| p.manifest.id.clone()) {
-            self.catalog.save_home();
             self.remember_query(&input);
             self.start_catalog(Request { provider, query: Query::Search(input) }, None);
         } else {
@@ -539,7 +668,7 @@ impl App {
             Err(error) => {
                 if !nested {
                     self.catalog.cancel();
-                    self.catalog.save_home();
+                    self.catalog.leave_view();
                     self.catalog.result = None;
                     self.catalog.selected.clear();
                 }
@@ -558,11 +687,6 @@ impl App {
             self.catalog.error = Some("The catalog extension has no build for this computer.".into());
             return;
         }
-        if nested {
-            self.catalog.save_page();
-        } else {
-            self.catalog.save_home();
-        }
         self.start_catalog(Request { provider, query: Query::Open(url) }, None);
     }
 
@@ -573,6 +697,16 @@ impl App {
         {
             self.start_catalog(request, Some(next));
         }
+    }
+
+    /// Options for a catalog command. Extensions that also tag files keep theirs for that.
+    pub(crate) fn catalog_option_args(&self, manifest: &extensions::Manifest) -> Vec<String> {
+        if !manifest.catalog_only {
+            return Vec::new();
+        }
+        let picks: Vec<usize> = manifest.options.iter().map(|option| self.pick_index(&manifest.id, option)).collect();
+        let fill = Fill { file: "", url: "", output: "", data: "", browser: "" };
+        extensions::option_args(manifest, &fill, &picks)
     }
 
     fn start_catalog(&mut self, request: Request, cursor: Option<String>) {
@@ -594,6 +728,7 @@ impl App {
         let cursor = cursor.filter(|c| !c.is_empty() && !c.chars().any(char::is_control));
         let append = cursor.is_some();
         if !append {
+            self.catalog.enter_view(&request);
             self.catalog.shelf.updates=None;
             self.catalog.shelf.cursors.clear();
             self.catalog.clear_artwork_queue();
@@ -614,6 +749,7 @@ impl App {
         let cwd = self.paths.data(&request.provider);
         let browser = self.paths.browser();
         let fill = Fill { file: "", url: "", output: "", data: &cwd.to_string_lossy(), browser: &browser.to_string_lossy() };
+        args.extend(self.catalog_option_args(&installed.manifest));
         let env = self.settings.helpers.command_env(&self.paths, &installed.manifest, &fill);
         self.catalog.serial += 1;
         let id = self.catalog.serial;

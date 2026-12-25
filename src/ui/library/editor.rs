@@ -1,196 +1,160 @@
-use super::*;
-use crate::{astryx::Button, library::editor::FIELDS};
+//! The FLAC editor sheet: tags, cover art and ReplayGain for one or more tracks.
 
-pub fn page(s: &App, k: &Kit) -> El {
-    let ed = &s.editor;
-    let busy = ed.saving || ed.loading;
-    let cancel = widgets::button(
-        k,
-        "close-editor",
-        "Cancel",
-        None,
-        ButtonVariant::Ghost,
-        |s: &mut App| s.editor = Default::default(),
-    )
-    .disabled(busy);
-    let save = widgets::button(
-        k,
-        "save-editor",
-        if ed.tab == 2 {
-            "Analyze and Save"
-        } else {
-            "Save Changes"
-        },
-        Some(&icons::CHECK),
-        ButtonVariant::Submit,
-        App::apply_edits,
-    )
-    .disabled(busy);
-    let count = ed.files.len();
-    let title = if count == 1 {
-        "Edit FLAC".to_owned()
-    } else {
-        format!("Edit {count} FLACs")
-    };
-    let mut page =
-        widgets::page("editor").child(widgets::page_title(k, &title, vec![cancel, save]));
+use crate::app::App;
+use crate::compat::Tx;
+use crate::library::editor::{FIELDS, PER_TRACK};
+use crate::ui::icons;
+use crate::ui::kit::{self, Variant, pal};
+use cpui::Ui;
+
+const KEY: &str = "tag-editor";
+
+pub(super) fn show(s: &mut App, ui: &mut Ui<'_>, tx: &mut Tx) {
+    let open = !s.editor.files.is_empty();
+    kit::sync_dialog(ui, KEY, open);
+    let count = s.editor.files.len();
+    let title = if count <= 1 { "Edit FLAC".to_owned() } else { format!("Edit {count} FLACs") };
+    ui.sheet(KEY).title(title).size(480).children(|ui| {
+        if s.editor.files.is_empty() {
+            return;
+        }
+        body(s, ui, tx);
+    });
+    if ui.dialog_dismissed(KEY) && !(s.editor.saving || s.editor.loading) {
+        s.editor = Default::default();
+    }
+}
+
+fn note(ui: &mut Ui<'_>, text: &str) {
+    ui.text(text).text_sm().text_color(pal().text_muted);
+}
+
+fn body(s: &mut App, ui: &mut Ui<'_>, tx: &mut Tx) {
+    let p = pal();
+    let busy = s.editor.saving || s.editor.loading;
     if busy {
-        return page.child(
-            row()
-                .key("edit-busy")
-                .role("status")
-                .center_y()
-                .gap(FLACORA.spacing.inline)
-                .child(Spinner::new().size(FLACORA.spinner.inline).build(k))
-                .child(
-                    text(if ed.loading {
-                        "Reading metadata…"
-                    } else {
-                        "Updating files…"
-                    })
-                    .font(k.ty.body)
-                    .color(k.c.text_muted),
-                ),
-        );
+        ui.key("edit-busy", |ui| {
+            ui.row().w_fill().py(20).gap(10).items_center().children(|ui| {
+                ui.spinner();
+                note(ui, if s.editor.loading { "Reading Metadata…" } else { "Updating Files…" });
+            });
+        });
+    } else {
+        let mut tab = s.editor.tab;
+        if kit::tabs(ui, "editor-tabs", "Edit", &mut tab, &[(0, "Metadata"), (1, "Cover Art"), (2, "ReplayGain")]) {
+            s.editor.tab = tab;
+        }
+        ui.scroll().w_fill().h_fill().children(|ui| {
+            ui.column().w_fill().pr(4).pt(6).gap(12).children(|ui| match s.editor.tab {
+                0 => metadata(s, ui),
+                1 => art(s, ui, tx),
+                _ => gain(s, ui),
+            });
+            let tags_changed = s.editor.original.iter().zip(&s.editor.draft).any(|(a, b)| a != &b.text);
+            let cover_changed = s.editor.art.as_ref().is_some_and(|a| Some(&a.key) != s.editor.old_cover.as_ref());
+            ui.column().w_fill().pt(10).gap(4).children(|ui| {
+                if s.editor.tab != 0 && tags_changed {
+                    note(ui, "Your metadata edits will also be saved.");
+                }
+                if s.editor.tab != 1 && cover_changed {
+                    note(ui, "Your replacement cover will also be saved.");
+                }
+            });
+        });
     }
-    let tabs = widgets::segmented(
-        k,
-        "editor-tabs",
-        SegmentedControl::new(&["Metadata", "Cover Art", "ReplayGain"], Some(ed.tab))
-            .label("Edit FLAC")
-            .on_pick(|s: &mut App, i, _| s.editor.tab = i),
-    );
-    page = page.child(row().w_full().items_start().child(tabs));
-    let note = |value: String| {
-        text(value)
-            .w_full()
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .wrap()
+    ui.row().w_fill().h(1).bg(p.separator).children(|_| {});
+    ui.row().w_fill().gap(8).justify_end().items_center().children(|ui| {
+        if kit::button_if(ui, "close-editor", "Cancel", None, Variant::Ghost, !busy) {
+            s.editor = Default::default();
+        }
+        let label = if s.editor.tab == 2 { "Analyze and Save" } else { "Save Changes" };
+        if kit::button_if(ui, "save-editor", label, Some(icons::CHECK), Variant::Primary, !busy) {
+            s.apply_edits();
+        }
+    });
+}
+
+fn metadata(s: &mut App, ui: &mut Ui<'_>) {
+    let p = pal();
+    let count = s.editor.files.len();
+    let intro = if count == 1 {
+        s.editor.files[0].clone()
+    } else {
+        "Only changed fields are applied; a field left blank keeps each track’s own value. Title, track number and ISRC stay per track.".into()
     };
-    let mut body = col().w_full().gap(FLACORA.spacing.row);
-    match ed.tab {
-        0 => {
-            body=body.child(note(if count==1 {ed.files[0].clone()}else{"Only changed fields are applied. Leave mixed values blank to keep each track’s tags.".into()}));
-            for (i, (_, label)) in FIELDS.iter().enumerate() {
-                let field = TextInput::new(&ed.draft[i])
-                    .label(*label)
-                    .placeholder(if count == 1 {
-                        ""
-                    } else {
-                        "Keep existing values"
-                    })
-                    .on_edit(move |s: &mut App| &mut s.editor.draft[i])
-                    .build(k)
-                    .key(format!("edit-field-{i}"))
-                    .grow(1.)
-                    .min_w(0.);
-                body = body.child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(FLACORA.spacing.group)
-                        .child(
-                            text(*label)
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .w(FLACORA.library.lookup_label_width),
-                        )
-                        .child(field),
-                );
+    note(ui, &intro);
+    let placeholder = if count == 1 { "" } else { "Mixed Values" };
+    kit::group(ui, |ui| {
+        let mut first = true;
+        for (i, (key, label)) in FIELDS.iter().enumerate() {
+            // A title, track number or ISRC is one track's own, never shared by a batch.
+            if count > 1 && PER_TRACK.contains(key) {
+                continue;
             }
-        }
-        1 => {
-            let art = ed.art.as_ref();
-            let label = art
-                .map(|a| {
-                    format!(
-                        "{} × {} · {} · {} KB",
-                        a.width,
-                        a.height,
-                        a.extension().to_uppercase(),
-                        a.bytes.len().div_ceil(1024)
-                    )
-                })
-                .unwrap_or_else(|| "No embedded cover".into());
-            if count > 1 {
-                body = body.child(note(
-                    "Preview shows the first track. A replacement applies to all selected tracks."
-                        .into(),
-                ));
+            if !first {
+                kit::separator(ui);
             }
-            body = body.child(
-                row()
-                    .center_y()
-                    .gap(FLACORA.spacing.section)
-                    .child(
-                        cover(
-                            k,
-                            art.and_then(|a| s.image(Some(&a.key))),
-                            FLACORA.artwork.catalog_tile,
-                        )
-                        .key("cover-preview"),
-                    )
-                    .child(
-                        col()
-                            .gap(FLACORA.spacing.inline)
-                            .items_start()
-                            .grow(1.)
-                            .min_w(0.)
-                            .child(text(label).font(k.ty.body_medium).color(k.c.text_strong))
-                            .child(
-                                Button::new("Choose Image…")
-                                    .icon(&icons::FOLDER)
-                                    .variant(ButtonVariant::Outline)
-                                    .on_press_tx(App::pick_art)
-                                    .action()
-                                    .build(k)
-                                    .key("choose-art"),
-                            )
-                            .child(
-                                Button::new("Extract Cover…")
-                                    .icon(&icons::FILE_UP)
-                                    .variant(ButtonVariant::Outline)
-                                    .disabled(art.is_none())
-                                    .on_press_tx(App::extract_art)
-                                    .action()
-                                    .build(k)
-                                    .key("extract-art"),
-                            )
-                            .child(
-                                widgets::button(
-                                    k,
-                                    "write-cover-jpg",
-                                    "Save cover.jpg",
-                                    None,
-                                    ButtonVariant::Outline,
-                                    |s: &mut App| s.export_art(None),
-                                )
-                                .disabled(art.is_none() || count != 1),
-                            ),
-                    ),
-            );
-            body=body.child(note("Choose JPEG, PNG or WebP up to 10 MiB. Save Changes embeds the image. Save cover.jpg creates a separate JPEG beside the track.".into()));
+            first = false;
+            ui.row().w_fill().px(14).py(6).gap(12).items_center().children(|ui| {
+                ui.row().w(100).children(|ui| {
+                    ui.text(*label).text_sm().font_medium().text_color(p.text_muted);
+                });
+                if let Some(draft) = s.editor.draft.get_mut(i) {
+                    kit::text_field(ui, &format!("edit-field-{i}"), draft, if placeholder.is_empty() { label } else { placeholder }, None);
+                }
+            });
         }
-        _ => {
-            body=body.child(text("Loudness normalization").font(k.ty.body_medium).color(k.c.text_strong))
-                .child(note("Analyze the selected files and write ReplayGain track gain and peak tags. The player controls playback loudness. Audio samples stay unchanged.".into()))
-                .child(row().w_full().center_y().justify_between()
-                    .child(text("Also Calculate Album Gain").font(k.ty.body_medium).color(k.c.text_strong))
-                    .child(crate::astryx::switch(k,"album-gain","Also Calculate Album Gain",ed.album_gain,|s:&mut App|s.editor.album_gain = !s.editor.album_gain)))
-                .child(note("Album gain groups the selected tracks by album artist and album. Select all tracks on each album for a complete measurement.".into()));
-        }
+    });
+}
+
+fn art(s: &mut App, ui: &mut Ui<'_>, tx: &mut Tx) {
+    let p = pal();
+    let count = s.editor.files.len();
+    let art = s.editor.art.as_ref();
+    let label = art
+        .map(|a| format!("{} × {} · {} · {} KB", a.width, a.height, a.extension().to_uppercase(), a.bytes.len().div_ceil(1024)))
+        .unwrap_or_else(|| "No Embedded Cover".into());
+    let has_art = art.is_some();
+    let image = art.and_then(|a| s.image(Some(&a.key))).cloned();
+    if count > 1 {
+        note(ui, "Preview shows the first track. A replacement applies to all selected tracks.");
     }
-    if ed.tab != 0 && ed.original.iter().zip(&ed.draft).any(|(a, b)| a != &b.text) {
-        body = body.child(note("Your metadata edits will also be saved.".into()));
+    let (mut choose, mut extract, mut write) = (false, false, false);
+    kit::group(ui, |ui| {
+        ui.row().w_fill().p(14).gap(16).items_center().children(|ui| {
+            ui.key("cover-preview", |ui| kit::cover(ui, image.as_ref(), 120.0));
+            ui.column().w_fill().gap(8).items_start().children(|ui| {
+                ui.text(&label).font_medium().text_color(p.text);
+                choose = kit::button(ui, "choose-art", "Choose Image…", Some(icons::IMAGE_PLUS), Variant::Outline).clicked();
+                extract = kit::button_if(ui, "extract-art", "Extract Cover…", Some(icons::IMAGE_DOWN), Variant::Outline, has_art);
+                write = kit::button_if(ui, "write-cover-jpg", "Save cover.jpg", Some(icons::DOWNLOAD), Variant::Outline, has_art && count == 1);
+            });
+        });
+    });
+    note(ui, "JPEG, PNG or WebP up to 10 MiB.");
+    if choose {
+        s.pick_art(tx);
     }
-    if ed.tab != 1
-        && ed
-            .art
-            .as_ref()
-            .is_some_and(|a| Some(&a.key) != ed.old_cover.as_ref())
-    {
-        body = body.child(note("Your replacement cover will also be saved.".into()));
+    if extract {
+        s.extract_art(tx);
     }
-    page.child(widgets::page_scroll(k, card(k, "edit-form", body)))
+    if write {
+        s.export_art(None);
+    }
+}
+
+fn gain(s: &mut App, ui: &mut Ui<'_>) {
+    let p = pal();
+    ui.text("Loudness Normalization").font_medium().text_color(p.text);
+    note(ui, "Writes ReplayGain tags. The audio stays unchanged.");
+    kit::group(ui, |ui| {
+        kit::group_row(ui, |ui| {
+            kit::row_text(ui, "Also Calculate Album Gain", Some("Select every track of an album for a correct result."));
+            let mut on = s.editor.album_gain;
+            if kit::keyed(ui, "album-gain", |ui| ui.switch(&mut on, "").aria_label("Also Calculate Album Gain").response()).changed() {
+
+                s.editor.album_gain = on;
+            }
+        });
+    });
 }

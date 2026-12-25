@@ -134,7 +134,7 @@ impl App {
                 let count: usize = discs.values().map(|(set, _)| set.len()).sum();
                 let total: u64 = discs.values().map(|(_, n)| u64::from(*n)).sum();
                 (count > 0 && total >= count as u64 && discs.values().all(|(_, n)| *n > 0))
-                    .then(|| (key, format!("{count}/{total} tracks")))
+                    .then(|| (key, format!("{count}/{total} Tracks")))
             })
             .collect()
     }

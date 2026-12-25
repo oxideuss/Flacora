@@ -152,8 +152,9 @@ impl Theme {
     }
 }
 
-pub use crate::astryx::ThemePreset;
+pub use crate::preset::ThemePreset;
 
+pub const DEFAULT_VOLUME: f32 = 0.7;
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 1;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -163,11 +164,15 @@ pub struct Settings {
     pub layout: crate::output::Layout,
     pub auto_tag: bool,
     pub lyrics: crate::lyrics::Preferences,
+    pub finishing: crate::finishing::Preferences,
     pub saved: crate::catalog::shelf::Saved,
+    pub verifier: crate::flac_checker::Preferences,
     pub disabled: std::collections::BTreeSet<String>,
     pub stats: BTreeMap<String,crate::management::Stats>,
     pub max_concurrent_jobs: usize,
     pub speed_limit: u64,
+    /// The player's volume, 0 to 1.
+    pub volume: f32,
     pub resume_queue_on_start: bool,
     pub resolver_failover: bool,
     pub downloader_failover: bool,
@@ -188,10 +193,13 @@ impl Default for Settings {
         Settings {
             output: default_output(), helpers: HelperPaths::default(), layout: crate::output::Layout::default(), auto_tag: false,
             lyrics: Default::default(),
+            finishing: Default::default(),
             saved: Default::default(),
+            verifier: Default::default(),
             disabled: Default::default(), stats: Default::default(),
             max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS, resume_queue_on_start: false,
             speed_limit: 0,
+            volume: DEFAULT_VOLUME,
             resolver_failover: true, downloader_failover: false, destination_services: Vec::new(), force_destination: false, retry_limit: 3, job_timeout_seconds: 900, theme: Theme::System,
             theme_preset: ThemePreset::default(), preferred: BTreeMap::new(), options: BTreeMap::new(),
         }
@@ -234,7 +242,9 @@ pub fn load_settings(paths: &Paths) -> Settings {
         layout: serde_json::from_value(json["layout"].clone()).unwrap_or_default(),
         auto_tag: json["auto_tag"].as_bool().unwrap_or_default(),
         lyrics: serde_json::from_value(json["lyrics"].clone()).unwrap_or_default(),
+        finishing: serde_json::from_value(json["finishing"].clone()).unwrap_or_default(),
         saved: serde_json::from_value(json["saved"].clone()).unwrap_or_default(),
+        verifier: crate::flac_checker::Preferences::from_json(&json["verifier"]),
         disabled: serde_json::from_value(json["disabled"].clone()).unwrap_or_default(),
         stats: serde_json::from_value(json["stats"].clone()).unwrap_or_default(),
         resume_queue_on_start: json["resume_queue_on_start"].as_bool().unwrap_or_default(),
@@ -257,6 +267,7 @@ pub fn load_settings(paths: &Paths) -> Settings {
             .map(|n| (n as usize).clamp(1, 4))
             .unwrap_or(DEFAULT_MAX_CONCURRENT_JOBS),
         speed_limit: json["speed_limit"].as_u64().unwrap_or_default().min(102400),
+        volume: json["volume"].as_f64().map_or(DEFAULT_VOLUME, |volume| volume.clamp(0.0, 1.0) as f32),
         theme: Theme::ALL.into_iter().find(|t| json["theme"].as_str() == Some(t.key())).unwrap_or_default(),
         theme_preset: ThemePreset::ALL.into_iter().find(|t| json["theme_preset"].as_str() == Some(t.key())).unwrap_or_default(),
         preferred: map("preferred"),
@@ -274,11 +285,14 @@ pub fn save_settings(paths: &Paths, settings: &Settings) -> Result<(), String> {
             "layout": settings.layout,
             "auto_tag": settings.auto_tag,
             "lyrics": settings.lyrics,
+            "finishing": settings.finishing,
             "saved": settings.saved,
+            "verifier": settings.verifier,
             "disabled": settings.disabled,
             "stats": settings.stats,
             "max_concurrent_jobs": settings.max_concurrent_jobs.clamp(1, 4),
             "speed_limit": settings.speed_limit,
+            "volume": settings.volume,
             "resume_queue_on_start": settings.resume_queue_on_start,
             "resolver_failover": settings.resolver_failover,
             "downloader_failover": settings.downloader_failover,
@@ -490,14 +504,15 @@ static STATUS_HTTP: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| 
         .build()
 });
 
-pub fn check_status(paths: &Paths, helpers: &HelperPaths, installed: &Installed) -> ExtensionStatus {
+/// Cancelling `handle` ends a status command early.
+pub fn check_status(paths: &Paths, helpers: &HelperPaths, installed: &Installed, handle: &runner::JobHandle) -> ExtensionStatus {
     if installed.manifest.requires_update() {
         return ExtensionStatus::Unknown(extensions::PACKAGE_UPDATE_REQUIRED.into());
     }
     if installed.manifest.status.is_empty() {
         return check_endpoint(&installed.manifest);
     }
-    match check_services(paths, helpers, installed) {
+    match check_services(paths, helpers, installed, handle) {
         Ok(services) => ExtensionStatus::Services(services),
         Err(error) => ExtensionStatus::Unknown(error),
     }
@@ -602,7 +617,7 @@ fn http_status(status: StatusCode) -> ExtensionStatus {
     }
 }
 
-fn check_services(paths: &Paths, helpers: &HelperPaths, installed: &Installed) -> Result<Vec<String>, String> {
+fn check_services(paths: &Paths, helpers: &HelperPaths, installed: &Installed, handle: &runner::JobHandle) -> Result<Vec<String>, String> {
     let manifest = &installed.manifest;
     let program = installed.executable().ok_or("No build for this computer")?;
     let (data, browser) = (paths.data(&manifest.id), paths.browser());
@@ -615,7 +630,7 @@ fn check_services(paths: &Paths, helpers: &HelperPaths, installed: &Installed) -
         cwd: data,
     };
     let (send, events) = channel();
-    let handle = runner::spawn(spec, Arc::new(move |event| { let _ = send.send(event); }))?;
+    runner::spawn_into(handle.clone(), spec, Arc::new(move |event| { let _ = send.send(event); }))?;
     // A browser-backed check can include the first CloakBrowser download.
     let deadline = Instant::now() + Duration::from_secs(if manifest.browser { 300 } else { 65 });
     let mut services = None;

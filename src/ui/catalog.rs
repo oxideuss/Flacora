@@ -1,379 +1,697 @@
-use super::theme::FLACORA;
+//! The catalog browser: provider picker, search or link field, home feed, results by kind,
+//! collections with back navigation, track selection and the saved shelf.
+
 mod shelf;
-use super::{theme::Kit, widgets::{self, card}};
-use crate::{app::{App, Page}, catalog::{Item, Kind, ResultPage}, icons, services};
-use rune::{Cursor, El, GrowthSpec, Icon, ScrollPos, SurfaceFit, Tx, col, el, icon, row, text};
-use crate::astryx::{Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, Spinner, TextInput};
-use std::{borrow::Cow, cell::Cell, collections::BTreeMap, rc::Rc};
+
+use super::icons::{self, Lucide};
+use super::kit::{self, As, Tone, Variant, pal};
+use super::theme;
+use crate::app::{App, Page};
+use crate::catalog::{Item, Kind, Loading, ResultPage};
+use crate::compat::{Image, TextEdit, Tx};
+use crate::services;
+use cpui::{Bitmap, Response, Sizing, Ui};
+use std::collections::BTreeMap;
+
+/// Width of a card in a feed shelf.
+const TILE: f32 = 150.0;
+/// Smallest column of the album and artist grids.
+const GRID_MIN: f32 = 150.0;
+/// Cover size in list rows.
+const ROW_ART: f32 = theme::LEAD;
+
+/// What a click inside a list asked for, applied once the list is built.
+enum Intent {
+    Toggle(String),
+    Open(String),
+    Quick(String, String),
+    Later(usize),
+    Artwork(String),
+}
 
 fn provider_display_name(name: &str) -> &str {
     name.strip_suffix(" Web").unwrap_or(name)
 }
 
-pub fn page(s: &App, k: &'static Kit) -> El {
-    let saved=widgets::button(k,"catalog-saved",if s.catalog.shelf.open{"Back to Catalog"}else{"Saved"},Some(&icons::CLOCK),
-        ButtonVariant::Outline,|s:&mut App|s.catalog.shelf.open = !s.catalog.shelf.open);
-    let head = widgets::page_title(k, "Catalog", vec![saved]);
-    if s.catalog.shelf.open {
-        return widgets::page("catalog-page").child(head).child(shelf::panel(s,k));
+pub fn page(s: &mut App, ui: &mut Ui<'_>, tx: &mut Tx) {
+    kit::page(ui, "catalog-page", None, |_| {}, |ui| {
+        if s.catalog.shelf.open {
+            shelf::panel(s, ui);
+        } else {
+            body(s, ui, tx);
+        }
+    });
+}
+
+/// Opens the saved shelf; its label counts the tracks kept for later. Returns whether it was pressed.
+fn saved_button(s: &App, ui: &mut Ui<'_>) -> bool {
+    let waiting = s.settings.saved.later.len();
+    let label = if waiting > 0 { format!("Saved ({waiting})") } else { "Saved".to_owned() };
+    kit::button(ui, "catalog-saved", &label, Some(icons::BOOKMARK), Variant::Outline).clicked()
+}
+
+fn body(s: &mut App, ui: &mut Ui<'_>, tx: &mut Tx) {
+    let p = pal();
+    if !s.loaded {
+        ui.key("catalog-loading", |ui| {
+            ui.row().gap(8).items_center().children(|ui| {
+                ui.spinner().size(14);
+                ui.text("Loading Catalog…").text_sm().text_color(p.text_muted);
+            });
+        });
+        skeleton(ui, Loading::Home);
+        return;
     }
-    let providers: Vec<_> = s.catalog_providers().collect();
-    let body = if !s.loaded {
-        row()
-            .key("catalog-loading")
-            .role("status")
-            .gap(FLACORA.spacing.inline)
-            .center_y()
-            .child(Spinner::new().size(FLACORA.spinner.inline).build(k))
-            .child(text("Loading Catalog…").font(k.ty.body).color(k.c.text_muted))
-    } else if providers.is_empty() {
+    if s.catalog_providers().next().is_none() {
         let outdated = s.installed.iter().any(|item| item.manifest.catalog && item.manifest.requires_update());
         let (title, detail) = if outdated {
             ("Update Required", "Install an updated catalog extension for your music service.")
         } else {
             ("Install a Catalog Extension", "Install a catalog extension for your music service.")
         };
-        widgets::empty_state(k, "catalog-empty", &icons::SEARCH, title,
-            s.catalog.error.as_deref().unwrap_or(detail),
-            Some(widgets::button(k, "catalog-install", "Go to Extensions", Some(&icons::PUZZLE), ButtonVariant::Submit,
-                |s: &mut App| s.page = Page::Extensions)))
-    } else {
-        let mut bar = widgets::filter_group("catalog-providers", "Catalog Provider");
-        let current = s.chosen_catalog_provider().map(|p| p.manifest.id.as_str());
-        let provider_count = providers.len();
-        for (idx, provider) in providers.into_iter().enumerate() {
-            let id = provider.manifest.id.clone();
-            let selected = current == Some(&id);
-            let key = format!("catalog-provider-{id}");
-            let label = provider_display_name(&provider.manifest.name).to_owned();
-            let logo = services::by_name(&label).and_then(|svc| widgets::provider_logo(s, svc, FLACORA.artwork.provider_inline));
-            bar = bar.child(widgets::filter_button(k, key, label, selected, logo, move |s: &mut App, _| {
-                s.choose_catalog_provider(id.clone());
-            }).position_in_set(idx + 1, provider_count));
+        let detail = s.catalog.error.clone().unwrap_or_else(|| detail.to_owned());
+        let (mut install, mut saved) = (false, false);
+        ui.key("catalog-empty", |ui| {
+            kit::empty(ui, icons::SEARCH, title, &detail, |ui| {
+                install = kit::button(ui, "catalog-install", "Go to Extensions", Some(icons::PUZZLE), Variant::Primary).clicked();
+                saved = saved_button(s, ui);
+            });
+        });
+        if saved {
+            s.catalog.shelf.open = true;
         }
-        let mut search = TextInput::new(&s.catalog.input)
-            .placeholder("Search or Paste a Music Link…")
-            .leading_icon(&icons::SEARCH).large()
-            .on_edit(|s: &mut App| &mut s.catalog.input)
-            .on_submit(|s: &mut App, _: &mut Tx| s.submit_catalog());
-        if !s.catalog.input.text.is_empty() {
-            search = search.trailing(
-                widgets::clear_input_button(k, "catalog-input", "Clear Search", |s: &mut App| &mut s.catalog.input)
-                    .key("catalog-clear-search"),
-            );
+        if install {
+            s.page = Page::Extensions;
         }
-        let search = search.build(k).grow(1.0).min_w(0.0).key("catalog-input");
-        let can_submit = !s.catalog.input.text.trim().is_empty() && s.importing == 0;
-        let submit = Button::new("Go").icon(&icons::ARROW_RIGHT)
-            .variant(ButtonVariant::Submit).control_size(ControlSize::Regular)
-            .disabled(!can_submit)
-            .on_press(|s: &mut App| s.submit_catalog())
-            .toolbar().build(k).key("catalog-submit");
-        let actions = row().w_full().gap(FLACORA.spacing.inline).center_y().child(search).child(submit);
-        let mut body = col().w_full().grow(1.0).min_h(0.0).gap(FLACORA.spacing.group)
-            .child(card(k, "catalog-controls", col().gap(FLACORA.spacing.row).child(actions).child(bar)));
-        if s.catalog.busy() || s.catalog.can_go_back() {
-            let mut status = row().gap(FLACORA.spacing.inline).center_y();
-            if s.catalog.can_go_back() {
-                status = status.child(widgets::button(k, "catalog-back", "Back", None, ButtonVariant::Ghost, App::back_in_catalog));
-            }
-            if s.catalog.busy() {
-                status = status.child(Spinner::new().size(FLACORA.spinner.inline).build(k))
-                    .child(text("Loading Catalog…").font(k.ty.small).color(k.c.text_muted))
-                    .child(widgets::button(k, "catalog-cancel", "Cancel", None, ButtonVariant::Ghost, |s: &mut App| s.catalog.cancel()));
-            }
-            body = body.child(status);
+        return;
+    }
+    controls(s, ui);
+    status(s, ui);
+    error(s, ui);
+    match s.catalog.result.clone() {
+        Some(result) => results(s, ui, tx, &result),
+        None if s.catalog.busy() => skeleton(ui, s.catalog.loading().unwrap_or(Loading::Open)),
+        None if s.catalog.error.is_none() => {
+            ui.key("catalog-idle", |ui| {
+                kit::empty(
+                    ui,
+                    icons::SEARCH,
+                    "Browse Music Catalogs",
+                    "",
+                    |_| {},
+                );
+            });
         }
-        if let Some(error) = &s.catalog.error {
-            let missing_extension = error == crate::catalog::MISSING_CATALOG_EXTENSION;
-            let outdated = error == crate::extensions::PACKAGE_UPDATE_REQUIRED;
-            let title = if outdated { "Update Required" } else if missing_extension { "Catalog Extension Required" } else { "Catalog Request Failed" };
-            let action = if missing_extension || outdated {
-                Some(widgets::button(
-                    k,
-                    "catalog-open-extensions",
-                    "Go to Extensions",
-                    Some(&icons::PUZZLE),
-                    ButtonVariant::Neutral,
-                    |s: &mut App| s.page = Page::Extensions,
-                ))
-            } else {
-                s.catalog.can_retry().then(|| widgets::button(
-                    k, "catalog-retry", "Try Again", Some(&icons::REFRESH_CW), ButtonVariant::Neutral,
-                    App::retry_catalog,
-                ))
-            };
-            body = body.child(widgets::error_banner(
-                k, "catalog-error-banner".into(), title, text(error.clone()).key("catalog-error"), action,
-            ));
-        }
-        if let Some(result) = &s.catalog.result {
-            body = body.child(results(s, k, result));
-        } else if !s.catalog.busy() && s.catalog.error.is_none() {
-            body = body.child(widgets::empty_state(
-                k,
-                "catalog-idle",
-                &icons::SEARCH,
-                "Browse Music Catalogs",
-                "Pick a platform to browse its feed, search for music, or paste a link.",
-                None,
-            ));
-        }
-        body
-    };
-    widgets::page("catalog-page").child(head).child(body)
+        None => {}
+    }
 }
 
-fn results(s: &App, k: &'static Kit, result: &ResultPage) -> El {
-    let tracks = result.items.iter().any(|item| item.kind == Kind::Track);
-    let all_selected = tracks && result.items.iter().filter(|item| item.kind == Kind::Track).all(|item| s.catalog.selected.contains(&item.url));
-    let mut header = row().gap(FLACORA.spacing.row).w_full().center_y().flex_wrap();
-    if let Some(url) = result.artwork.as_deref() {
-        header = header.child(artwork(s, k, "catalog-cover", Some(url), &icons::DISC, FLACORA.artwork.catalog_cover, false));
+/// The search field, Go and Saved, then the provider choices.
+fn controls(s: &mut App, ui: &mut Ui<'_>) {
+    let p = pal();
+    let providers: Vec<(String, String, Option<Bitmap>)> = s
+        .catalog_providers()
+        .map(|provider| {
+            let label = provider_display_name(&provider.manifest.name).to_owned();
+            let logo = services::by_name(&label).and_then(|svc| s.provider_logos.get(svc.key)).and_then(Image::bitmap);
+            (provider.manifest.id.clone(), label, logo)
+        })
+        .collect();
+    let current = s.chosen_catalog_provider().map(|p| p.manifest.id.clone());
+    let can_submit = !s.catalog.input.text.trim().is_empty() && s.importing == 0;
+    let (mut submit, mut pick, mut saved) = (false, None, false);
+    ui.key("catalog-controls", |ui| {
+        ui.column().w_fill().gap(10).px(12).py(10).bg(p.group).border(1, p.separator).rounded(theme::RADIUS_GROUP).children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                let field = kit::text_field(ui, "catalog-input", &mut s.catalog.input, "Search or Paste a Music Link…", Some(icons::SEARCH));
+                if field.submitted() && can_submit {
+                    submit = true;
+                }
+                if !s.catalog.input.text.is_empty() && kit::icon_button(ui, "catalog-clear-input", icons::X, "Clear Search").clicked() {
+                    s.catalog.input.clear();
+                    kit::request_focus("catalog-input");
+                }
+                if kit::button_if(ui, "catalog-submit", "Go", Some(icons::ARROW_RIGHT), Variant::Primary, can_submit) {
+                    submit = true;
+                }
+                saved = saved_button(s, ui);
+            });
+            ui.key("catalog-providers", |ui| {
+                kit::choices(ui, "Platform", |ui| {
+                    let platforms = ui.row().w_fill().gap(6).items_center().flex_wrap().children_with_response(|ui| {
+                        // One line: with no room for every name, only the chosen platform keeps its own.
+                        let named = kit::chips_fit(providers.iter().map(|(_, label, _)| label.as_str()), 6.0, ui.available_width());
+                        for (id, label, logo) in &providers {
+                            let on = current.as_deref() == Some(id.as_str());
+                            let key = format!("catalog-provider-{id}");
+                            let pressed = match logo {
+                                Some(logo) if !named && !on => kit::chip_picture(ui, &key, label, logo),
+                                _ => kit::chip(ui, &key, label, logo.as_ref(), on),
+                            };
+                            if pressed && !on {
+                                pick = Some(id.clone());
+                            }
+                        }
+                    });
+                    platforms.1
+                });
+            });
+        });
+    });
+    if submit {
+        s.submit_catalog();
     }
-    header = header.child(text(result.title.clone()).font(k.ty.body_medium).color(k.c.text_strong).truncate().grow(1.0).min_w(0.0));
-    if tracks {
-        let (label, glyph) = if all_selected { ("Clear Selection", &icons::X) } else { ("Select Loaded Tracks", &icons::CIRCLE_CHECK) };
-        header = header.child(widgets::button(k, "catalog-select-all", label, Some(glyph), ButtonVariant::Outline,
-            move |s: &mut App| {
-                if all_selected {
-                    s.catalog.selected.clear();
-                } else if let Some(result) = &s.catalog.result {
-                    for item in result.items.iter().filter(|item| item.kind == Kind::Track) {
-                        s.catalog.selected.insert(item.url.clone());
+    if let Some(id) = pick {
+        s.choose_catalog_provider(id);
+    }
+    if saved {
+        s.catalog.shelf.open = true;
+    }
+}
+
+fn status(s: &mut App, ui: &mut Ui<'_>) {
+    if !s.catalog.busy() {
+        return;
+    }
+    let p = pal();
+    let mut cancel = false;
+    ui.key("catalog-status", |ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.spinner().size(14);
+            ui.text("Loading Catalog…").text_sm().text_color(p.text_muted);
+            ui.spacer();
+            cancel = kit::button(ui, "catalog-cancel", "Cancel", Some(icons::X), Variant::Ghost).clicked();
+        });
+    });
+    if cancel {
+        s.catalog.cancel();
+    }
+}
+
+fn error(s: &mut App, ui: &mut Ui<'_>) {
+    let Some(error) = s.catalog.error.clone() else { return };
+    let missing_extension = error == crate::catalog::MISSING_CATALOG_EXTENSION;
+    let outdated = error == crate::extensions::PACKAGE_UPDATE_REQUIRED;
+    let title = if outdated {
+        "Update Required"
+    } else if missing_extension {
+        "Catalog Extension Required"
+    } else {
+        "Catalog Request Failed"
+    };
+    let can_retry = s.catalog.can_retry();
+    let (mut extensions, mut retry) = (false, false);
+    ui.key("catalog-error", |ui| {
+        kit::banner(ui, "catalog-error-banner", if missing_extension { Tone::Warning } else { Tone::Error }, title, &error, |ui| {
+            if missing_extension || outdated {
+                extensions = kit::button(ui, "catalog-open-extensions", "Go to Extensions", Some(icons::PUZZLE), Variant::Outline).clicked();
+            } else if can_retry {
+                retry = kit::button(ui, "catalog-retry", "Try Again", Some(icons::REFRESH_CW), Variant::Outline).clicked();
+            }
+        });
+    });
+    if extensions {
+        s.page = Page::Extensions;
+    }
+    if retry {
+        s.retry_catalog();
+    }
+}
+
+/// Placeholders in the shape of the page on its way: the header, then shelves of cards for a
+/// feed, track rows and a card grid for a search, or track rows for a link.
+fn skeleton(ui: &mut Ui<'_>, loading: Loading) {
+    ui.key("catalog-skeleton", |ui| {
+        ui.column().w_fill().gap(14).children(|ui| {
+            ui.row().h(theme::CONTROL).gap(8).items_center().children(|ui| {
+                ui.skeleton().w(180).h(18);
+                ui.skeleton().w(52).h(12);
+            });
+            ui.column().w_fill().gap(18).children(|ui| match loading {
+                Loading::Home => {
+                    for _ in 0..2 {
+                        skeleton_section(ui, |ui| {
+                            ui.row().w_fill().gap(10).pb(6).overflow_hidden().children(|ui| {
+                                for _ in 0..8 {
+                                    skeleton_card(ui, Some(TILE));
+                                }
+                            });
+                        });
                     }
                 }
-            }));
-    }
-    if !s.catalog.selected.is_empty() {
-        if !all_selected {
-            header = header.child(widgets::button(k, "catalog-clear-selection", "Clear", Some(&icons::X), ButtonVariant::Ghost,
-                |s: &mut App| s.catalog.selected.clear()));
-        }
-        header = header.child(widgets::button(k, "catalog-use", &format!("To Downloads ({})", s.catalog.selected.len()),
-            Some(&icons::ARROW_RIGHT), ButtonVariant::Submit, |s: &mut App| s.prepare_catalog_tracks()));
-    }
-    let home = s.catalog.showing_home();
-    let mut list = col().w_full().gap(FLACORA.spacing.inline).pb(FLACORA.spacing.section)
-        .child(if home && !result.items.is_empty() { feed(s, k, result) } else { result_rows(s, k, result) });
-    if result.next.is_some() && !s.catalog.busy() {
-        list = list.child(widgets::button(k, "catalog-more", "Load More", None, ButtonVariant::Outline,
-            |s: &mut App| s.catalog_more()).self_center());
-    }
-    let mut content = col().key("catalog-result-page").w_full().grow(1.0).min_h(0.0).gap(FLACORA.spacing.label).child(header);
-    if tracks && s.catalog.collection_url().is_some() {
-        content=content.child(shelf::collection(s,k,result));
-    }
-    if !result.note.is_empty() {
-        content = content.child(text(result.note.clone()).font(k.ty.small).color(k.c.text_muted).wrap());
-    }
-    let key = if home { "catalog-feed" } else { "catalog-results" };
-    content.child(widgets::page_scroll(k, col().key(key).child(list)))
+                Loading::Search => {
+                    skeleton_section(ui, |ui| skeleton_rows(ui, 3));
+                    skeleton_section(ui, |ui| {
+                        ui.grid(GRID_MIN).w_fill().gap(10).children(|ui| {
+                            for _ in 0..4 {
+                                skeleton_card(ui, None);
+                            }
+                        });
+                    });
+                }
+                Loading::Open => skeleton_section(ui, |ui| skeleton_rows(ui, 6)),
+            });
+        });
+    });
 }
 
-fn result_rows(s: &App, k: &'static Kit, result: &ResultPage) -> El {
-    if result.items.is_empty() {
-        return col().w_full().child(text("No items found.").font(k.ty.body).color(k.c.text_muted).py(FLACORA.spacing.section));
-    }
-    let count = result.items.len();
-    let existing=s.library_url_set();
-    col().key("catalog-rows").w_full().growth(GrowthSpec::default()).virtual_rows(
-        count,
-        FLACORA.catalog.estimated_row_height,
-        |s: &App, i| {
-            s.catalog
-                .result
-                .as_ref()
-                .and_then(|page| page.items.get(i))
-                .map(|item| Cow::Borrowed(item.url.as_str()))
-                .unwrap_or_else(|| Cow::Owned(format!("catalog-row-{i}")))
-        },
-        move |s: &App, i| {
-            let Some(item) = s.catalog.result.as_ref().and_then(|page| page.items.get(i)) else {
-                return el();
-            };
-            let mut wrap = col().w_full().gap(FLACORA.spacing.small).pb(FLACORA.spacing.small);
+/// A section's label, then its content.
+fn skeleton_section(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
+    ui.column().w_fill().gap(8).children(|ui| {
+        ui.skeleton().w(96).h(12);
+        content(ui);
+    });
+}
+
+/// A card as [`card`] draws it: square art, a title and a detail line.
+fn skeleton_card(ui: &mut Ui<'_>, width: Option<f32>) {
+    let p = pal();
+    ui.column()
+        .when_some(width, |c, w| c.w(w))
+        .when(width.is_none(), |c| c.w_fill())
+        .p(8)
+        .gap(6)
+        .rounded(theme::RADIUS_GROUP)
+        .bg(p.group)
+        .border(1, p.separator)
+        .children(|ui| {
+            // A skeleton keeps one line's height; the square comes from its container.
+            ui.row().w_fill().aspect_ratio(1.0).max_h(1.0e6).children(|ui| {
+                ui.skeleton().size(Sizing::Percent(1.0), Sizing::Percent(1.0)).rounded(theme::RADIUS_ROW);
+            });
+            ui.skeleton().w(Sizing::Percent(0.75)).h(12);
+            ui.skeleton().w(Sizing::Percent(0.5)).h(10);
+        });
+}
+
+/// Track rows as [`track_row`] draws them: checkbox, art, title and artist, then the row's buttons.
+fn skeleton_rows(ui: &mut Ui<'_>, count: usize) {
+    kit::group(ui, |ui| {
+        for i in 0..count {
             if i > 0 {
-                wrap = wrap.child(Divider::horizontal().build(k));
+                kit::separator(ui);
             }
-            let in_library=item.kind == Kind::Track && existing.contains(&crate::destination::canonical(&item.url));
-            wrap.child(item_row(s, k, i, item, in_library))
-        },
-    )
+            ui.row().w_fill().min_h(theme::ROW_TALL).px(12).py(7).gap(12).items_center().children(|ui| {
+                ui.skeleton().size(16, 16).rounded(4);
+                ui.skeleton().size(ROW_ART, ROW_ART).rounded(theme::RADIUS_ROW);
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.skeleton().w(Sizing::Percent(0.35)).h(12);
+                    ui.skeleton().w(Sizing::Percent(0.2)).h(10);
+                });
+                ui.skeleton().size(16, 16).rounded_full();
+                ui.skeleton().size(16, 16).rounded_full();
+            });
+        }
+    });
 }
 
-fn feed(s: &App, k: &Kit, result: &ResultPage) -> El {
-    let shelves: Vec<(&str, Vec<&Item>)> = if result.sections.is_empty() {
-        [Kind::Track, Kind::Album, Kind::Playlist, Kind::Artist].into_iter()
-            .map(|kind| (kind.plural(), result.items.iter().filter(|item| item.kind == kind).collect()))
+fn results(s: &mut App, ui: &mut Ui<'_>, tx: &mut Tx, result: &ResultPage) {
+    let p = pal();
+    let track_urls: Vec<&str> = result.items.iter().filter(|i| i.kind == Kind::Track).map(|i| i.url.as_str()).collect();
+    let only = s.catalog.only_on(result);
+    let tracks = !track_urls.is_empty() && only.is_none_or(|kind| kind == Kind::Track);
+    let all_selected = tracks && track_urls.iter().all(|url| s.catalog.selected.contains(*url));
+    let selected = s.catalog.selected.len();
+    let home = s.catalog.showing_home();
+    let cover = result.artwork.as_deref().map(|url| (url.to_owned(), s.catalog.artwork(url).cloned()));
+    let mut intents = Vec::new();
+    let (mut select_all, mut clear, mut use_tracks, mut more) = (false, false, false, false);
+    let mut pick = None;
+
+    ui.key("catalog-result-page", |ui| {
+        ui.column().w_fill().gap(14).children(|ui| {
+            // Header: cover, title, counts and selection actions.
+            ui.row().w_fill().min_h(theme::CONTROL).gap(12).items_center().children(|ui| {
+                if let Some((url, image)) = &cover {
+                    let r = art(ui, "catalog-cover", image.as_ref(), icons::DISC, 56.0, false);
+                    if image.is_none() {
+                        want_art(ui, &r, url, 0, &mut intents);
+                    }
+                }
+                ui.row().w_fill().layout_priority(0.5).children(|ui| {
+                    kit::on_baseline(ui, |ui| {
+                        ui.text(&result.title).text_size(16).font_semibold().text_color(p.text).truncate().layout_priority(0.5);
+                        ui.text(count_label(result)).text_sm().text_color(p.text_muted);
+                    });
+                });
+                if tracks {
+                    let (label, glyph) = if all_selected { ("Clear Selection", icons::X) } else { ("Select Loaded Tracks", icons::LIST_CHECKS) };
+                    select_all = kit::button(ui, "catalog-select-all", label, Some(glyph), Variant::Outline).clicked();
+                }
+                if selected > 0 {
+                    if !all_selected {
+                        clear = kit::button(ui, "catalog-clear-selection", "Clear", Some(icons::X), Variant::Ghost).clicked();
+                    }
+                    use_tracks = kit::button(ui, "catalog-use", &format!("To Downloads ({selected})"), Some(icons::ARROW_RIGHT), Variant::Primary).clicked();
+                }
+            });
+            if tracks && s.catalog.collection_url().is_some() {
+                shelf::collection(s, ui, tx, result);
+            }
+            if !result.note.is_empty() {
+                ui.text(&result.note).text_sm().text_color(p.text_muted);
+            }
+            if !home && result.kinds().count() > 1 {
+                pick = kind_chips(ui, result, only);
+            }
+            let key = if home { "catalog-feed" } else { "catalog-results" };
+            ui.key(key, |ui| {
+                ui.column().w_fill().gap(18).children(|ui| {
+                    if home && !result.items.is_empty() {
+                        feed(s, ui, result, &mut intents);
+                    } else {
+                        by_kind(s, ui, result, only, &mut intents);
+                    }
+                });
+            });
+            if result.next.is_some() && !s.catalog.busy() {
+                ui.row().w_fill().center().children(|ui| {
+                    more = kit::button(ui, "catalog-more", "Load More", Some(icons::CHEVRON_DOWN), Variant::Outline).clicked();
+                });
+            }
+        });
+    });
+
+    if select_all {
+        if all_selected {
+            s.catalog.selected.clear();
+        } else {
+            for url in track_urls {
+                s.catalog.selected.insert(url.to_owned());
+            }
+        }
+    }
+    if clear {
+        s.catalog.selected.clear();
+    }
+    if let Some(kind) = pick {
+        s.catalog.only = kind;
+    }
+    apply(s, intents);
+    if use_tracks {
+        s.prepare_catalog_tracks();
+    }
+    if more {
+        s.catalog_more();
+    }
+}
+
+/// The choices of what to show: everything, or one kind. Returns the one just picked.
+fn kind_chips(ui: &mut Ui<'_>, result: &ResultPage, only: Option<Kind>) -> Option<Option<Kind>> {
+    let mut picked = None;
+    ui.key("catalog-kinds", |ui| {
+        kit::choices(ui, "Show", |ui| {
+            let kinds = ui.row().w_fill().gap(6).items_center().flex_wrap().children_with_response(|ui| {
+                for kind in std::iter::once(None).chain(result.kinds().map(Some)) {
+                    let label = kind.map_or("All", Kind::plural);
+                    if kit::chip(ui, &format!("catalog-kind-{}", label.to_lowercase()), label, None, kind == only) && kind != only {
+                        picked = Some(kind);
+                    }
+                }
+            });
+            kinds.1
+        });
+    });
+    picked
+}
+
+fn apply(s: &mut App, intents: Vec<Intent>) {
+    for intent in intents {
+        match intent {
+            Intent::Toggle(url) => {
+                if !s.catalog.selected.remove(&url) {
+                    s.catalog.selected.insert(url);
+                }
+            }
+            Intent::Open(url) => s.open_catalog(url, true),
+            Intent::Quick(url, title) => s.quick_queue_catalog_track(url, title),
+            Intent::Later(index) => s.save_later(index),
+            Intent::Artwork(url) => s.request_catalog_artwork(&url),
+        }
+    }
+}
+
+fn count_label(result: &ResultPage) -> String {
+    let n = result.items.len();
+    let more = if result.next.is_some() { "+" } else { "" };
+    if n == 1 { "1 Item".to_owned() } else { format!("{n}{more} Items") }
+}
+
+fn item_icon(kind: Kind) -> Lucide {
+    match kind {
+        Kind::Track => icons::MUSIC,
+        Kind::Album => icons::DISC,
+        Kind::Playlist => icons::LIST_MUSIC,
+        Kind::Artist => icons::USER_ROUND,
+    }
+}
+
+/// Artwork in a square (or a circle for artists), with a placeholder icon while there is none.
+fn art(ui: &mut Ui<'_>, key: &str, image: Option<&Image>, glyph: Lucide, size: f32, round: bool) -> Response {
+    let p = pal();
+    let bitmap = image.and_then(Image::bitmap);
+    let radius = if round { size / 2.0 } else { theme::RADIUS_ROW };
+    let response = ui.key(key, |ui| {
+        ui.row()
+            .size(size, size)
+            .rounded(radius)
+            .overflow_hidden()
+            .bg(p.hover)
+            .center()
+            .children_with_response(|ui| match &bitmap {
+                Some(bitmap) => {
+                    ui.image(bitmap).size(size, size);
+                }
+                None => kit::icon(ui, glyph, (size * 0.4).clamp(12.0, 44.0), p.text_dim),
+            })
+            .1
+    });
+    kit::mark(key, &response);
+    response
+}
+
+/// Asks for artwork once its placeholder shows in the window. Until laid out, only the first
+/// items ask, so a long page does not fetch everything at once.
+fn want_art(ui: &mut Ui<'_>, placeholder: &Response, url: &str, index: usize, intents: &mut Vec<Intent>) {
+    let rect = placeholder.rect();
+    let (w, h) = ui.window_size();
+    let shown = if rect.w <= 0.0 {
+        ui.request_repaint();
+        index < 24
+    } else {
+        rect.x < w && rect.x + rect.w > 0.0 && rect.y < h && rect.y + rect.h > 0.0
+    };
+    if shown {
+        intents.push(Intent::Artwork(url.to_owned()));
+    }
+}
+
+fn artwork_of(s: &App, item: &Item) -> Option<Image> {
+    item.artwork.as_deref().and_then(|url| s.catalog.artwork(url)).cloned()
+}
+
+/// Item art that asks for its image when visible.
+fn item_art(s: &App, ui: &mut Ui<'_>, key: &str, item: &Item, index: usize, size: f32, intents: &mut Vec<Intent>) {
+    let image = artwork_of(s, item);
+    let response = art(ui, key, image.as_ref(), item_icon(item.kind), size, item.kind == Kind::Artist);
+    if image.is_none()
+        && let Some(url) = &item.artwork
+    {
+        want_art(ui, &response, url, index, intents);
+    }
+}
+
+/// Search and collection results: tracks as a list, the other kinds as card grids.
+fn by_kind(s: &App, ui: &mut Ui<'_>, result: &ResultPage, only: Option<Kind>, intents: &mut Vec<Intent>) {
+    let p = pal();
+    if result.items.is_empty() {
+        ui.key("catalog-no-items", |ui| {
+            kit::empty(ui, icons::SEARCH, "No Items Found", "Try another search or open a different link.", |_| {});
+        });
+        return;
+    }
+    let library = s.library_url_set();
+    for kind in result.kinds().filter(|kind| only.is_none_or(|only| only == *kind)) {
+        let items: Vec<(usize, &Item)> = result.items.iter().enumerate().filter(|(_, i)| i.kind == kind).collect();
+        ui.key(("catalog-kind", kind.plural()), |ui| {
+            ui.column().w_fill().gap(8).children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    kit::icon(ui, item_icon(kind), 14.0, p.text_muted);
+                    kit::on_baseline(ui, |ui| {
+                        kit::section_label(ui, kind.plural());
+                        ui.text(items.len()).text_sm().text_color(p.text_dim);
+                    });
+                });
+                if kind == Kind::Track {
+                    ui.key("catalog-rows", |ui| {
+                        kit::group(ui, |ui| {
+                            for (n, (index, item)) in items.iter().enumerate() {
+                                if n > 0 {
+                                    kit::separator(ui);
+                                }
+                                let in_library = library.contains(&crate::destination::canonical(&item.url));
+                                ui.key(item.url.as_str(), |ui| track_row(s, ui, *index, item, in_library, intents));
+                            }
+                        });
+                    });
+                } else {
+                    ui.grid(GRID_MIN).w_fill().gap(10).children(|ui| {
+                        for (index, item) in &items {
+                            ui.key(item.url.as_str(), |ui| {
+                                card(s, ui, &format!("catalog-item-{index}"), *index, item, None, intents);
+                            });
+                        }
+                    });
+                }
+            });
+        });
+    }
+}
+
+fn track_row(s: &App, ui: &mut Ui<'_>, index: usize, item: &Item, in_library: bool, intents: &mut Vec<Intent>) {
+    let p = pal();
+    let selected = s.catalog.selected.contains(&item.url);
+    let saved = s.settings.saved.later.iter().any(|b| b.url == item.url);
+    let busy = s.importing > 0;
+    ui.row()
+        .w_fill()
+        .min_h(theme::ROW_TALL)
+        .px(12)
+        .py(7)
+        .gap(12)
+        .items_center()
+        .when(selected, |c| c.bg(p.selected))
+        .hover(|st| st.bg(if selected { p.selected } else { p.hover }))
+        .children(|ui| {
+            let mut on = selected;
+            let toggled = kit::keyed(ui, format!("catalog-item-{index}"), |ui| ui.checkbox(&mut on, "").aria_label(format!("Select {}", item.title)).response());
+            if toggled.changed() {
+                intents.push(Intent::Toggle(item.url.clone()));
+            }
+            item_art(s, ui, &format!("catalog-artwork-{index}"), item, index, ROW_ART, intents);
+            ui.column().w_fill().gap(2).layout_priority(0.5).children(|ui| {
+                ui.text(&item.title).font_medium().text_color(p.text).truncate();
+                let detail = if item.detail.is_empty() { item.kind.label().to_owned() } else { item.detail.clone() };
+                ui.text(detail).text_sm().text_color(p.text_muted).truncate();
+            });
+            if in_library {
+                ui.key(format!("catalog-in-library-{index}"), |ui| kit::pill_icon(ui, icons::CIRCLE_CHECK, "In Library", Tone::Success));
+            }
+            let (glyph, label) = if saved { (icons::BOOKMARK_FILLED, "Remove from Download Later") } else { (icons::BOOKMARK, "Download Later") };
+            let tint = if saved { p.accent } else { p.text_muted };
+            if kit::icon_button_tinted(ui, &format!("later-{index}"), glyph, label, tint).clicked() {
+                intents.push(Intent::Later(index));
+            }
+            if kit::icon_button_if(ui, &format!("catalog-quick-{index}"), icons::PLUS, "Quick Queue to Downloads", p.text_muted, !busy).clicked() {
+                intents.push(Intent::Quick(item.url.clone(), item.title.clone()));
+            }
+        });
+}
+
+/// A cover card. Tracks toggle their selection; other kinds open. `width` fixes the card's
+/// width in shelves; in grids it fills its cell.
+fn card(s: &App, ui: &mut Ui<'_>, key: &str, index: usize, item: &Item, width: Option<f32>, intents: &mut Vec<Intent>) {
+    let p = pal();
+    let selected = item.kind == Kind::Track && s.catalog.selected.contains(&item.url);
+    let image = artwork_of(s, item);
+    let round = item.kind == Kind::Artist;
+    let bitmap = image.as_ref().and_then(Image::bitmap);
+    let mut art_response = None;
+    let detail = if item.detail.is_empty() { item.kind.label() } else { item.detail.as_str() };
+    let what = if item.kind == Kind::Track { As::Toggle(selected) } else { As::Button };
+    let response = kit::keyed(ui, key, |ui| {
+        let area = ui
+            .column()
+            .when_some(width, |c, w| c.w(w))
+            .when(width.is_none(), |c| c.w_fill())
+            .p(8)
+            .gap(6)
+            .rounded(theme::RADIUS_GROUP)
+            .bg(p.group)
+            .border(1, if selected { p.accent } else { p.separator })
+            .hover(|st| st.bg(p.press_over(p.group)));
+        kit::press(area, what, theme::RADIUS_GROUP, format_args!("{}, {detail}", item.title), |ui| {
+            let r = ui
+                .row()
+                .w_fill()
+                .aspect_ratio(1.0)
+                .rounded(if round { 999.0 } else { theme::RADIUS_ROW })
+                .max_h(1.0e6)
+                .overflow_hidden()
+                .bg(p.hover)
+                .center()
+                .children_with_response(|ui| match &bitmap {
+                    Some(bitmap) => {
+                        ui.image(bitmap).size(Sizing::Percent(1.0), Sizing::Percent(1.0));
+                    }
+                    None => kit::icon(ui, item_icon(item.kind), 34.0, p.text_dim),
+                })
+                .1;
+            art_response = Some(r);
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                ui.text(&item.title).font_medium().text_color(p.text).truncate().w_fill();
+                if selected {
+                    kit::icon(ui, icons::CIRCLE_CHECK, 14.0, p.accent);
+                }
+            });
+            ui.text(detail).text_sm().text_color(p.text_muted).truncate();
+        })
+    });
+    if response.clicked() {
+        intents.push(if item.kind == Kind::Track { Intent::Toggle(item.url.clone()) } else { Intent::Open(item.url.clone()) });
+    }
+    if image.is_none()
+        && let (Some(url), Some(r)) = (&item.artwork, &art_response)
+    {
+        want_art(ui, r, url, index, intents);
+    }
+}
+
+/// The provider's home feed: horizontal shelves of cards.
+fn feed(s: &App, ui: &mut Ui<'_>, result: &ResultPage, intents: &mut Vec<Intent>) {
+    let shelves: Vec<(&str, Vec<(usize, &Item)>)> = if result.sections.is_empty() {
+        [Kind::Track, Kind::Album, Kind::Playlist, Kind::Artist]
+            .into_iter()
+            .map(|kind| (kind.plural(), result.items.iter().enumerate().filter(|(_, i)| i.kind == kind).collect()))
             .collect()
     } else {
-        let items: BTreeMap<_, _> = result.items.iter().map(|item| (item.url.as_str(), item)).collect();
-        result.sections.iter().map(|section| {
-            let cards = section.urls.iter().filter_map(|url| items.get(url.as_str()).copied()).collect();
-            (section.title.as_str(), cards)
-        }).collect()
+        let items: BTreeMap<&str, (usize, &Item)> = result.items.iter().enumerate().map(|(i, item)| (item.url.as_str(), (i, item))).collect();
+        result
+            .sections
+            .iter()
+            .map(|section| (section.title.as_str(), section.urls.iter().filter_map(|url| items.get(url.as_str()).copied()).collect()))
+            .collect()
     };
-    col().w_full().gap(FLACORA.spacing.shelf).children(shelves.into_iter().filter(|(_, items)| !items.is_empty()).enumerate()
-        .map(|(index, (title, items))| feed_shelf(s, k, index, title, &items)))
-}
-
-fn feed_shelf(s: &App, k: &Kit, index: usize, title: &str, items: &[&Item]) -> El {
-    let key = format!("catalog-shelf-{index}");
-    let position = Rc::new(Cell::new(ScrollPos::default()));
-    let watch = position.clone();
-    let cards = row().gap(FLACORA.spacing.row).children(items.iter().enumerate().map(|(item_index, item)| {
-        feed_card(s, k, format!("catalog-feed-item-{index}-{item_index}"), item)
-    }));
-    let shelf = col().key(key.clone()).w_full().min_w(0.0).scroll_x().scroll_edge_fade(FLACORA.catalog.edge_fade)
-        .on_scroll_offset(move |at| watch.set(at))
-        .child(cards);
-    let mut head = row().w_full().center_y().gap(FLACORA.spacing.small)
-        .child(widgets::section(k, title, None).grow(1.0).min_w(0.0));
-    if items.len() > 1 {
-        for (direction, glyph, label, name) in [
-            (-1.0, &icons::CHEVRON_LEFT, "Scroll Left", "prev"),
-            (1.0, &icons::CHEVRON_RIGHT, "Scroll Right", "next"),
-        ] {
-            let viewport = key.clone();
-            let position = position.clone();
-            head = head.child(IconButton::new(glyph).variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Large).label(label).help(label)
-                .on_press_tx(move |_: &mut App, tx| {
-                    let at = position.get();
-                    let x = (at.offset[0] + direction * at.viewport[0] * FLACORA.catalog.scroll_fraction).clamp(0.0, at.max[0]);
-                    tx.scroll_to(viewport.clone(), x, 0.0);
-                })
-                .build(k).key(format!("{key}-{name}")));
-        }
-    }
-    col().w_full().min_w(0.0).gap(FLACORA.spacing.label).child(head).child(shelf)
-}
-
-fn feed_card(s: &App, k: &Kit, key: String, item: &Item) -> El {
-    let selected = s.catalog.selected.contains(&item.url);
-    let action = match (item.kind, selected) {
-        (Kind::Track, true) => "Deselect",
-        (Kind::Track, false) => "Select",
-        _ => "Open",
-    };
-    let url = item.url.clone();
-    let kind = item.kind;
-    let mut title = row().w_full().gap(FLACORA.spacing.small).center_y()
-        .child(text(item.title.clone()).font(k.ty.body_medium).color(k.c.text_strong).truncate().grow(1.0).min_w(0.0));
-    if selected {
-        title = title.child(icon(&icons::CIRCLE_CHECK, FLACORA.icons.inline).color(k.c.success.fg));
-    }
-    let mut card = col().key(key.clone()).w(FLACORA.catalog.tile_width).padding(FLACORA.spacing.inline).gap(FLACORA.spacing.small)
-        .role("button").label(format!("{action} {}", item.title)).focusable(true)
-        .focus_ring(super::theme::FOCUS_RING_WIDTH, super::theme::FOCUS_RING_OFFSET, k.c.border_focus).cursor(Cursor::Pointer)
-        .radius(k.radius.md).fill(k.c.surface_raised_base).hover(k.c.hover)
-        .border(FLACORA.border.normal, if selected { k.c.border_focus } else { k.c.border_base })
-        .on_press(move |s: &mut App| {
-            if kind == Kind::Track {
-                toggle_track(s, &url);
-            } else {
-                s.open_catalog(url.clone(), true);
-            }
-        })
-        .child(artwork(s, k, &format!("{key}-artwork"), item.artwork.as_deref(), item_icon(kind), FLACORA.artwork.catalog_tile, kind == Kind::Artist))
-        .child(title)
-        .child(text(if item.detail.is_empty() { item.kind.label().to_owned() } else { item.detail.clone() })
-            .font(k.ty.small).color(k.c.text_muted).truncate());
-    if kind == Kind::Track {
-        card = card.checked(selected);
-    }
-    card
-}
-
-fn toggle_track(s: &mut App, url: &str) {
-    if !s.catalog.selected.remove(url) {
-        s.catalog.selected.insert(url.to_owned());
-    }
-}
-
-fn item_icon(kind: Kind) -> &'static Icon {
-    match kind {
-        Kind::Track => &icons::MUSIC,
-        Kind::Album => &icons::DISC,
-        Kind::Playlist => &icons::LIST_MUSIC,
-        Kind::Artist => &icons::MIC_VOCAL,
-    }
-}
-
-fn item_row(s: &App, k: &Kit, index: usize, item: &Item, in_library:bool) -> El {
-    let url = item.url.clone();
-    let selected = s.catalog.selected.contains(&url);
-    let description = if item.detail.is_empty() { item.kind.label().into() } else { format!("{} · {}", item.kind.label(), item.detail) };
-    let art = artwork(s, k, &format!("catalog-artwork-{index}"), item.artwork.as_deref(), item_icon(item.kind), FLACORA.artwork.catalog_row, item.kind == Kind::Artist);
-    let info = col().gap(FLACORA.spacing.text).grow(1.0).min_w(0.0)
-        .child(text(item.title.clone()).font(k.ty.body_medium).color(k.c.text_strong).truncate())
-        .child(text(description).font(k.ty.small).color(k.c.text_muted).truncate());
-    if item.kind == Kind::Track {
-        let quick_url = url.clone();
-        let quick_title = item.title.clone();
-        let quick = widgets::icon_button(
-            k,
-            &format!("catalog-quick-{index}"),
-            &icons::PLUS,
-            "Quick Queue to Downloads",
-            move |s: &mut App| s.quick_queue_catalog_track(quick_url.clone(), quick_title.clone()),
-        )
-        .disabled(s.importing > 0);
-        let action = widgets::button(k, &format!("catalog-item-{index}"), if selected { "Selected" } else { "Select" },
-            selected.then_some(&icons::CIRCLE_CHECK), if selected { ButtonVariant::Submit } else { ButtonVariant::Outline },
-            move |s: &mut App| toggle_track(s, &url));
-        let mut row_el = row().w_full().gap(FLACORA.spacing.row).center_y().px(FLACORA.spacing.small).py(FLACORA.spacing.small)
-            .child(art)
-            .child(info);
-        if in_library {
-            row_el = row_el.child(
-                widgets::status_badge(k, &icons::CIRCLE_CHECK, "In Library", Some(k.c.info))
-                    .key(format!("catalog-in-library-{index}")),
-            );
-        }
-        let saved=s.settings.saved.later.iter().any(|b|b.url==item.url);
-        let later=widgets::icon_button(k,&format!("later-{index}"),if saved{&icons::CHECK}else{&icons::CLOCK},
-            if saved{"Remove from Download Later"}else{"Download Later"}, move |s:&mut App|s.save_later(index));
-        row_el.child(later).child(quick).child(action)
-    } else {
-        let cue = row().gap(FLACORA.spacing.small).center_y().px(FLACORA.spacing.label).a11y_hidden()
-            .child(text("Open").font(k.ty.small_medium).color(k.c.text_muted))
-            .child(icon(&icons::CHEVRON_RIGHT, FLACORA.icons.inline).color(k.c.icon_muted));
-        row()
-            .key(format!("catalog-item-{index}"))
-            .role("button")
-            .label(format!("Open {}", item.title))
-            .focusable(true)
-            .focus_ring(super::theme::FOCUS_RING_WIDTH, super::theme::FOCUS_RING_OFFSET, k.c.border_focus)
-            .cursor(Cursor::Pointer)
-            .radius(k.radius.sm)
-            .hover(k.c.hover)
-            .w_full().gap(FLACORA.spacing.row).center_y().px(FLACORA.spacing.label).py(FLACORA.spacing.label)
-            .on_press(move |s: &mut App| s.open_catalog(url.clone(), true))
-            .child(art)
-            .child(info)
-            .child(cue)
-    }
-}
-
-fn artwork(s: &App, k: &Kit, key: &str, url: Option<&str>, placeholder: &'static Icon, size: f32, round: bool) -> El {
-    let radius = if round { size / 2.0 } else { k.radius.md };
-    let frame = el().size(size, size).radius(radius).fill(k.c.layer_02).a11y_hidden();
-    let frame = if let Some(image) = url.and_then(|url| s.catalog.artwork(url)) {
-        frame.pixels_fit(image.pixels(), SurfaceFit::Fill)
-    } else {
-        let placeholder_frame = frame.center().child(icon(placeholder, size * FLACORA.artwork.placeholder_ratio).color(k.c.icon_muted));
-        if let Some(url) = url {
-            let url = url.to_owned();
-            placeholder_frame.key(url.clone()).on_visible(move |s: &mut App, visible, _| {
-                if visible {
-                    s.request_catalog_artwork(&url);
+    for (index, (title, items)) in shelves.into_iter().filter(|(_, items)| !items.is_empty()).enumerate() {
+        let key = format!("catalog-shelf-{index}");
+        let mut step = 0.0f32;
+        ui.key(&key, |ui| {
+            ui.column().w_fill().gap(8).children(|ui| {
+                ui.row().w_fill().gap(4).items_center().children(|ui| {
+                    ui.row().w_fill().children(|ui| kit::section_label(ui, title));
+                    if items.len() > 1 {
+                        if kit::icon_button(ui, &format!("{key}-prev"), icons::CHEVRON_LEFT, "Scroll Left").clicked() {
+                            step = -1.0;
+                        }
+                        if kit::icon_button(ui, &format!("{key}-next"), icons::CHEVRON_RIGHT, "Scroll Right").clicked() {
+                            step = 1.0;
+                        }
+                    }
+                });
+                let (_, area) = ui.scroll().flex_row().w_fill().children_with_response(|ui| {
+                    ui.row().gap(10).pb(6).children(|ui| {
+                        for (item_index, (i, item)) in items.iter().enumerate() {
+                            card(s, ui, &format!("catalog-feed-item-{index}-{item_index}"), *i, item, Some(TILE), intents);
+                        }
+                    });
+                });
+                if step != 0.0
+                    && let Some(m) = ui.scroll_metrics(&area)
+                {
+                    let to = (m.offset + step * m.viewport * 0.8).clamp(0.0, m.max_offset());
+                    ui.set_scroll_offset(&area, to);
                 }
-            })
-        } else {
-            placeholder_frame
-        }
-    };
-    el().key(key.to_owned()).size(size, size).child(frame)
+            });
+        });
+    }
 }

@@ -4,7 +4,7 @@ use crate::{
     app::{Msg, Page},
     library::Entry,
 };
-use rune::{FileDialogOptions, Tx};
+use crate::compat::{FileDialogOptions, Tx};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 
@@ -22,6 +22,9 @@ pub struct Bookmark {
     pub url: String,
     #[serde(default)]
     pub tracks: Vec<String>,
+    /// The address of the cover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<String>,
 }
 
 #[derive(Default)]
@@ -63,25 +66,47 @@ fn tracks(page: &ResultPage) -> Vec<String> {
 
 impl App {
     pub fn save_later(&mut self, index: usize) {
-        let Some(item) = self
-            .catalog
-            .result
-            .as_ref()
-            .and_then(|p| p.items.get(index))
-        else {
-            return;
-        };
+        let Some(page) = &self.catalog.result else { return };
+        let Some(item) = page.items.get(index) else { return };
         let list = &mut self.settings.saved.later;
         if let Some(at) = list.iter().position(|b| b.url == item.url) {
             list.remove(at);
+            self.success("Removed from Download Later.");
         } else {
             list.push(Bookmark {
                 title: format!("{} · {}", item.title, item.detail),
                 url: item.url.clone(),
                 tracks: vec![],
+                // The tracks of an album may come without a cover of their own.
+                artwork: item.artwork.clone().or_else(|| page.artwork.clone()),
             });
+            let message = format!("Saved \"{}\" for later. It waits on the Downloads page.", item.title);
+            self.success(message);
         }
         self.save_settings();
+    }
+
+    /// Drops a track from Download Later once it is in the queue.
+    pub(crate) fn forget_later(&mut self, url: &str) {
+        let key = crate::destination::canonical(url);
+        let list = &mut self.settings.saved.later;
+        let count = list.len();
+        list.retain(|item| crate::destination::canonical(&item.url) != key);
+        if list.len() != count {
+            self.save_settings();
+        }
+    }
+
+    /// The Download Later tracks that are not in the link box yet.
+    pub fn later_waiting(&self) -> usize {
+        let links: Vec<_> = self.url.text.split_whitespace().collect();
+        self.settings.saved.later.iter().filter(|item| !links.contains(&item.url.as_str())).count()
+    }
+
+    pub fn open_later(&mut self) {
+        self.page = Page::Catalog;
+        self.catalog.shelf.open = true;
+        self.catalog.shelf.tab = 0;
     }
 
     pub fn remember_query(&mut self, input: &str) {
@@ -157,6 +182,7 @@ impl App {
             url,
             title: page.title.clone(),
             tracks: urls,
+            artwork: page.cover(),
         };
         let saved = &mut self.settings.saved.collections;
         if let Some(item) = saved.iter_mut().find(|i| i.url == record.url) {
@@ -244,7 +270,7 @@ impl App {
                 urls.push(entry.url.clone());
             }
         }
-        self.url = rune::TextEdit::new(urls.join(" "));
+        self.url = crate::compat::TextEdit::new(urls.join(" "));
         self.page = Page::Downloads;
         self.batch_destination = None;
     }

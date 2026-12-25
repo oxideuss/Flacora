@@ -407,6 +407,13 @@ pub struct Fill<'a> {
 /// Arguments for a run: the manifest's args, then each option's args.
 pub fn command_args(manifest: &Manifest, fill: &Fill, picked: &[usize]) -> Vec<String> {
     let mut args: Vec<String> = manifest.args.iter().map(|a| fill_in(a, fill, None)).collect();
+    args.extend(option_args(manifest, fill, picked));
+    args
+}
+
+/// The arguments of each option's picked choice.
+pub fn option_args(manifest: &Manifest, fill: &Fill, picked: &[usize]) -> Vec<String> {
+    let mut args = Vec::new();
     for (option, &index) in manifest.options.iter().zip(picked) {
         let value = option.choices.get(index).map(|c| c.value.as_str());
         args.extend(option.args.iter().map(|a| fill_in(a, fill, value)));

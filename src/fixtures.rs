@@ -1,7 +1,7 @@
 //! Fixed data for headless scenes and tests: extension manifests, a queue and a library.
 
 use crate::{
-    app::{App, Page},
+    app::{App, Page, SettingsSection},
     extensions::{self, Manifest},
     jobs::{Job, Status},
     library::Entry,
@@ -9,7 +9,7 @@ use crate::{
     services,
     store::{ExtensionStatus, Installed, Paths, Theme, ThemePreset, Tools},
 };
-use rune::TextEdit;
+use crate::compat::TextEdit;
 use serde_json::Value;
 use std::{path::PathBuf, sync::LazyLock};
 
@@ -40,6 +40,9 @@ pub fn app() -> App {
     app.installed = installed;
     app.tools = Some(Tools { ffmpeg: Some("9.0".into()), ffmpeg_managed: Some("9.0".into()), browser: Some("145.0.7632.159.7".into()) });
     app.history = history();
+    let file = |entry: &Entry| (entry.files[0].clone(), crate::library::SidecarInfo { exists: true, size: 41 * 1024 * 1024, ..Default::default() });
+    app.library_files = app.history.iter().map(file).collect();
+    app.free_space = Some(218 << 30);
     app.settings.output = PathBuf::from("C:\\Users\\you\\Music\\Flacora");
     app
 }
@@ -90,6 +93,7 @@ pub fn job(app: &mut App, extension: &str, url: &str, status: Status) -> u64 {
         layout: app.settings.layout.clone(),
         auto_tag: app.settings.auto_tag,
         lyrics: app.settings.lyrics.clone(),
+        finishing: app.settings.finishing.clone(),
         lyrics_outcome: None,
         staging: None,
         handle: (status == Status::Running).then(JobHandle::detached),
@@ -197,6 +201,31 @@ pub fn queue(s: &mut App) {
     s.url = TextEdit::new("https://tidal.com/track/441821360");
 }
 
+/// Failed downloads with other ways to get the track, and tracks saved for later.
+pub fn queue_alternatives(s: &mut App) {
+    *s = app();
+    let failed = || Status::Failed("FLAC is not available for this track".into());
+    let resolved = job(s, "apollo", "https://listen.tidal.com/track/532554866", failed());
+    describe(s, resolved, "Golden", "HUNTR/X, EJAE, AUDREY NUNA, REI AMI", "", "");
+    let job_mut = s.jobs.iter_mut().find(|job| job.id == resolved).unwrap();
+    job_mut.quality = None;
+    job_mut.album = None;
+    job_mut.original_url = "https://open.spotify.com/track/1CPZ5BxNNd0n0nF4Orb9JS".into();
+    job_mut.resolved = Some(("Odesli".into(), services::detect("open.spotify.com")));
+    job_mut.links = [
+        ("Tidal", "https://listen.tidal.com/track/532554866"),
+        ("Deezer", "https://www.deezer.com/track/3412534581"),
+        ("Amazon Music", "https://music.amazon.com/tracks/B0FGGSTFL2"),
+    ].map(|(service, url)| (service.to_owned(), url.to_owned())).into();
+    job_mut.log = vec!["Error: FLAC is not available for this track".into()];
+    // A pasted Deezer link, which a resolver can look up elsewhere.
+    let direct = job(s, "apollo", "https://www.deezer.com/track/1", failed());
+    s.jobs.iter_mut().find(|job| job.id == direct).unwrap().log = vec!["Error: FLAC is not available for this track".into()];
+    s.settings.saved.later = [("Golden · HUNTR/X", 100), ("Soda Pop · Saja Boys", 102)]
+        .map(|(title, id)| crate::catalog::shelf::Bookmark { title: title.into(), url: format!("https://www.deezer.com/track/{id}"), tracks: Vec::new(), artwork: None })
+        .into();
+}
+
 /// A failed job whose log is long enough to be virtualized, with Details closed.
 pub fn queue_long_log(s: &mut App) {
     queue(s);
@@ -204,6 +233,12 @@ pub fn queue_long_log(s: &mut App) {
     job.show_log = false;
     job.log = (1..=40).map(|i| format!("CloakBrowser: {}% of 526 MB", i * 2)).collect();
     job.log.push("Error: FLAC is not available for this track".into());
+}
+
+/// The Library with the second row's actions menu open.
+pub fn library_row_menu(s: &mut App) {
+    library(s);
+    s.library_menu = Some(1);
 }
 
 pub fn queue_actions(s: &mut App) {
@@ -284,7 +319,7 @@ pub fn choose(s: &mut App) {
         job.album = None;
         job.handle = Some(JobHandle::detached());
     }
-    let links = r#"@flacora {"event":"links","links":{"Tidal":"https://listen.tidal.com/track/532554866","Deezer":"https://www.deezer.com/track/3412534581","Amazon Music":"https://music.amazon.com/tracks/B0FGGSTFL2","Pandora":"https://www.pandora.com/TR:1","Spotify":"https://open.spotify.com/track/1CPZ5BxNNd0n0nF4Orb9JS"}}"#;
+    let links = r#"@flacora {"event":"links","links":{"Tidal":"https://listen.tidal.com/track/532554866","Deezer":"https://www.deezer.com/track/3412534581","Amazon Music":"https://music.amazon.com/tracks/B0FGGSTFL2","Pandora":"https://www.pandora.com/TR:1","Apple Music":"https://music.apple.com/us/song/1","YouTube Music":"https://music.youtube.com/watch?v=1","Spotify":"https://open.spotify.com/track/1CPZ5BxNNd0n0nF4Orb9JS"}}"#;
     s.apply(crate::app::Msg::Job(id, crate::runner::JobEvent::Line(links.into())));
     s.apply(crate::app::Msg::Job(id, crate::runner::JobEvent::Exit(Ok(0))));
 }
@@ -358,6 +393,8 @@ pub fn library_outdated_metadata(s: &mut App) {
 
 pub fn library_sources(s: &mut App) {
     library_lookups(s);
+    s.history[2].service = "Local".into();
+    s.history[2].url.clear();
     let legacy = &mut s.history[3];
     legacy.service.clear();
     legacy.url = "https://open.spotify.com/track/1CPZ5BxNNd0n0nF4Orb9JS".into();
@@ -402,6 +439,14 @@ pub fn tag_editor(s:&mut App){
     s.editor.draft=s.editor.original.iter().map(TextEdit::new).collect();
 }
 
+/// The editor for three tracks of one album: shared tags filled, mixed ones blank.
+pub fn batch_tag_editor(s:&mut App){
+    library_albums(s);
+    s.editor.files=s.history.iter().take(3).filter_map(|e| e.files.first().cloned()).collect();
+    s.editor.original=["","HUNTR/X","KPop Demon Hunters","","2025","","","1","14",""].map(String::from).into();
+    s.editor.draft=s.editor.original.iter().map(TextEdit::new).collect();
+}
+
 pub fn art_editor(s:&mut App){
     tag_editor(s);s.editor.tab=1;
 }
@@ -415,6 +460,50 @@ pub fn mini_player(s:&mut App) {
     s.browse.open=false;
     s.play_file(&s.history[0].files[0].clone());
     s.seek_audio(64.);
+}
+
+/// Made-up lyrics for the player scenes, one line every four seconds.
+const LYRICS: [&str; 14] = [
+    "Streetlights hum a quiet tune", "The city folds into the night", "I count the windows, one by one",
+    "And every one is burning bright", "", "Hold the line, hold the line", "We were never meant to fade",
+    "Hold the line, hold the line", "Every echo that we made", "Morning breaks the silver glass",
+    "Footsteps fading down the hall", "Nothing gold was meant to last", "But we kept it after all", "Hold the line",
+];
+
+/// The full player with synced lyrics, the sixth line playing.
+pub fn full_player(s:&mut App) {
+    mini_player(s);
+    let lines = LYRICS.iter().enumerate().map(|(i, text)| crate::lyrics::Line { at: 40.0 + i as f64 * 4.0, text: (*text).into() }).collect();
+    let player = s.player.as_mut().unwrap();
+    player.lyrics = Some(crate::lyrics::Lyrics::Synced(lines));
+    s.player_full = true;
+}
+
+/// The mini player with the queue open beside the page.
+pub fn mini_player_queue(s:&mut App) {
+    mini_player(s);
+    s.player_queue = true;
+}
+
+/// The full player in the light theme.
+pub fn full_player_light(s:&mut App) {
+    full_player(s);
+    s.settings.theme = Theme::Light;
+}
+
+/// The full player with lyrics that have no times.
+pub fn full_player_plain(s:&mut App) {
+    mini_player(s);
+    let lines = LYRICS.iter().filter(|t| !t.is_empty()).map(|t| (*t).to_owned()).collect();
+    s.player.as_mut().unwrap().lyrics = Some(crate::lyrics::Lyrics::Plain(lines));
+    s.player_full = true;
+}
+
+/// The full player for a track without lyrics.
+pub fn full_player_no_lyrics(s:&mut App) {
+    mini_player(s);
+    s.player.as_mut().unwrap().lyrics = None;
+    s.player_full = true;
 }
 
 pub fn library_grid(s:&mut App){
@@ -433,8 +522,9 @@ pub fn library_local_lyrics(s: &mut App) {
     let file = s.history[0].files[0].clone();
     s.history.truncate(1);
     s.library_files.insert(file.clone(), crate::library::SidecarInfo {
-        exists: true,
+        exists: true, size: 28_420_000,
         sidecars: vec![("LRC".into(), file.replace(".flac", ".lrc"))],
+        embedded_lyrics: false,
     });
     s.track_inspector = Some((s.history[0].date, file.clone()));
     s.track_specs.insert(file.clone(), Some(crate::library::TrackSpecs {
@@ -450,13 +540,14 @@ pub fn library_batch(s: &mut App) {
     s.library_files.insert(
         s.history[0].files[0].clone(),
         crate::library::SidecarInfo {
-            exists: true,
+            exists: true, size: 28_420_000,
             sidecars: vec![("LRC".into(), "C:/Users/you/Music/Flacora/HUNTR_X - Golden (Tidal).lrc".into())],
+            embedded_lyrics: false,
         },
     );
     s.library_files.insert(
         s.history[1].files[0].clone(),
-        crate::library::SidecarInfo { exists: false, sidecars: Vec::new() },
+        crate::library::SidecarInfo { exists: false, size: 0, sidecars: Vec::new(), embedded_lyrics: false },
     );
     s.library_select_mode = true;
     s.library_selected.insert(App::entry_selection_key(&s.history[0]));
@@ -507,6 +598,18 @@ pub fn catalog_results(s: &mut App) {
     });
 }
 
+/// Every catalog platform installed.
+pub fn catalog_platforms(s: &mut App) {
+    catalog_results(s);
+    for (id, name) in [("apple-web", "Apple Music Web"), ("ytmusic-web", "YouTube Music Web")] {
+        let mut extension = installed("deezer-web");
+        extension.manifest.id = id.into();
+        extension.manifest.name = name.into();
+        s.installed.push(extension);
+    }
+    s.installed.sort_by_key(|i| i.manifest.name.to_lowercase());
+}
+
 pub fn catalog_collection(s:&mut App) {
     catalog_results(s);
     s.catalog.fixture_collection("https://www.deezer.com/playlist/1234567");
@@ -536,6 +639,26 @@ pub fn catalog_idle(s: &mut App) {
     *s = app();
     s.page = Page::Catalog;
     s.installed.extend(["deezer-web", "spotify-web", "tidal-web"].map(installed));
+}
+
+fn catalog_loading(s: &mut App, loading: crate::catalog::Loading) {
+    catalog_idle(s);
+    s.catalog.select_provider("spotify-web".into());
+    s.catalog.pretend_loading("spotify-web", loading);
+}
+
+pub fn catalog_loading_home(s: &mut App) {
+    catalog_loading(s, crate::catalog::Loading::Home);
+}
+
+pub fn catalog_loading_search(s: &mut App) {
+    catalog_loading(s, crate::catalog::Loading::Search);
+    s.catalog.input = TextEdit::new("Golden");
+}
+
+pub fn catalog_loading_link(s: &mut App) {
+    catalog_loading(s, crate::catalog::Loading::Open);
+    s.catalog.input = TextEdit::new("https://example.com/playlist/1");
 }
 
 pub fn catalog_with_resolver_sources(s: &mut App) {
@@ -620,18 +743,31 @@ pub fn catalog_missing_extension(s: &mut App) {
     s.submit_catalog();
 }
 
-pub fn lookup_queue(s: &mut App) {
-    library_lookups(s);
-    s.enqueue_lookup(0, "musixmatch");
-    let job = &mut s.jobs[0];
-    job.status = Status::Done;
-    job.saved.push(job.lookup_file.as_ref().unwrap().with_extension("lrc").to_string_lossy().into_owned());
+/// Gives every sample track a file of its own, for lookups that tell tracks apart by file.
+pub fn separate_files(s: &mut App) {
+    for (index, entry) in s.history.iter_mut().enumerate() {
+        entry.files = vec![format!("C:/Music/Track {index}.flac")];
+    }
 }
 
-pub fn embedded_lyrics_queue(s: &mut App) {
-    lookup_queue(s);
-    s.jobs[0].lyrics.embed = true;
-    s.jobs[0].lyrics_outcome = Some(crate::lyrics::Outcome::Embedded);
+/// Library rows whose lyrics and tags are being fetched, waiting, and failed.
+pub fn library_lookup_status(s: &mut App) {
+    library_lookups(s);
+    separate_files(s);
+    for (index, id) in [(0, "lrclib"), (1, "musicbrainz"), (2, "lrclib")] {
+        s.enqueue_lookup(index, id);
+    }
+    s.jobs[0].status = Status::Running;
+    s.jobs[2].status = Status::Failed("No lyrics were found for this track".into());
+    s.watched_lookups.clear();
+}
+
+/// The log of a failed lookup, opened from its Library row.
+pub fn library_lookup_details(s: &mut App) {
+    library_lookup_status(s);
+    let job = &mut s.jobs[2];
+    job.log = ["Reading Golden.flac", "Searching for synced lyrics", "Error: No lyrics were found for this track"].map(str::to_owned).into();
+    s.lookup_details = Some(job.id);
 }
 
 /// Installed extensions across all categories, including Athena's live services.
@@ -778,12 +914,14 @@ pub fn settings(s: &mut App) {
 
 pub fn settings_default_dropdown(s: &mut App) {
     settings(s);
+    s.settings_section = SettingsSection::Defaults;
     s.settings.preferred.insert("tidal".into(), "nereus".into());
     s.settings_picker_open = Some("tidal");
 }
 
 pub fn settings_live_defaults(s: &mut App) {
     settings(s);
+    s.settings_section = SettingsSection::Defaults;
     s.extension_status.insert("athena".into(), ExtensionStatus::Services(vec!["Tidal".into()]));
     s.settings_picker_open = Some("tidal");
 }
@@ -793,7 +931,7 @@ pub fn settings_customized(s: &mut App) {
     s.settings.layout = crate::output::Layout {
         filename: crate::output::Filename::TitleArtist,
         folders: crate::output::Folders::ArtistAlbum,
-        template: String::new(),
+        ..Default::default()
     };
     s.settings.theme = Theme::Dark;
     s.settings.theme_preset = ThemePreset::Stone;
@@ -812,20 +950,176 @@ pub fn settings_reset_downloads(s: &mut App) {
 
 pub fn settings_matcha(s: &mut App) {
     settings(s);
+    s.settings_section = SettingsSection::Appearance;
     s.settings.theme = Theme::Light;
     s.settings.theme_preset = ThemePreset::Matcha;
 }
 
-pub fn settings_update_available(s: &mut App) {
+/// States that depend on the network, the disk or a rare failure, so they seldom show.
+pub fn update_available(s: &mut App) {
+    queue(s);
+    newer_release(s);
+    let version = s.available_update.as_ref().map(|release| release.version.to_string()).unwrap_or_default();
+    s.success(format!("Flacora v{version} is available."));
+}
+
+pub fn update_checking(s: &mut App) {
     settings(s);
+    s.settings_section = SettingsSection::About;
+    s.checking_app_update = true;
+}
+
+pub fn update_current(s: &mut App) {
+    settings(s);
+    s.settings_section = SettingsSection::About;
+    s.success(format!("Flacora v{} is up to date.", crate::updates::CURRENT_VERSION));
+}
+
+pub fn update_failed(s: &mut App) {
+    settings(s);
+    s.settings_section = SettingsSection::About;
+    s.warn("GitHub returned HTTP 429. Try again later.");
+}
+
+pub fn queue_low_space(s: &mut App) {
+    queue(s);
+    s.automation.low_space = Some(412 << 20);
+    s.free_space = Some(412 << 20);
+}
+
+pub fn queue_finished(s: &mut App) {
+    queue(s);
+    s.jobs.retain(Job::is_finished);
+    let summary = s.batch_summary(None).describe();
+    s.success(format!("Queue finished. {summary}"));
+}
+
+pub fn queue_cancelled(s: &mut App) {
+    queue(s);
+    for job in s.jobs.iter_mut().filter(|job| !job.is_finished()) {
+        job.handle = None;
+        job.status = Status::Cancelled;
+        job.stage = None;
+        job.progress = None;
+    }
+}
+
+pub fn queue_removed(s: &mut App) {
+    queue(s);
+    let done = s.jobs.iter().find(|job| job.status == Status::Done).map(|job| job.id).unwrap();
+    s.remove_job(done);
+}
+
+pub fn extension_remove_confirmation(s: &mut App) {
+    extensions_page(s);
+    s.confirm_action = Some(crate::app::ConfirmAction::RemoveExtension("apollo".into()));
+}
+
+pub fn extensions_checking(s: &mut App) {
+    extensions_page(s);
+    s.checking = s.installed.iter().map(|item| (item.manifest.id.clone(), 0)).collect();
+}
+
+pub fn extensions_removing(s: &mut App) {
+    extensions_page(s);
+    s.removing = s.installed.iter().map(|item| item.manifest.id.clone()).collect();
+}
+
+pub fn extensions_remove_blocked(s: &mut App) {
+    extensions_page(s);
+    job(s, "hermes", "https://music.amazon.com/tracks/B0FD256Q8F", Status::Queued);
+    s.ask_remove_all_extensions();
+}
+
+pub fn extensions_restore(s: &mut App) {
+    extensions_page(s);
+    s.restore_extensions = Some(crate::management::Backup::empty());
+}
+
+pub fn library_empty(s: &mut App) {
+    library(s);
+    s.history.clear();
+    s.library_files.clear();
+}
+
+pub fn library_no_match(s: &mut App) {
+    library(s);
+    s.search = TextEdit::new("Nothing like this");
+}
+
+pub fn library_missing(s: &mut App) {
+    library(s);
+    for entry in s.history.iter().take(2) {
+        if let Some(info) = s.library_files.get_mut(&entry.files[0]) {
+            info.exists = false;
+        }
+    }
+}
+
+pub fn library_removed(s: &mut App) {
+    library(s);
+    s.remove_entry(0);
+}
+
+pub fn library_loading(s: &mut App) {
+    loading(s);
+    s.page = Page::Library;
+}
+
+pub fn library_unavailable(s: &mut App) {
+    library_empty(s);
+    s.error("Library unavailable. Changes cannot be saved: database disk image is malformed");
+}
+
+pub fn catalog_error(s: &mut App) {
+    catalog_loading_search(s);
+    s.catalog.pretend_failure("The catalog service did not answer in time.");
+}
+
+pub fn catalog_update_required(s: &mut App) {
+    catalog_idle(s);
+    for item in s.installed.iter_mut().filter(|item| item.manifest.catalog) {
+        item.manifest.package_format = 0;
+    }
+}
+
+pub fn verifier_checking(s: &mut App) {
+    flac_checker_results(s);
+    s.flac_checker.hold_batch();
+}
+
+pub fn verifier_building(s: &mut App) {
+    flac_checker_detail(s);
+    if let Some(detail) = s.flac_checker.detail.as_mut() {
+        detail.report = None;
+    }
+}
+
+pub fn verifier_failed(s: &mut App) {
+    flac_checker_results(s);
+    s.flac_checker.open_detail(3, None);
+}
+
+pub fn playback_failed(s: &mut App) {
+    library(s);
+    s.error("Playback failed: The audio device is no longer available.");
+}
+
+fn newer_release(s: &mut App) {
     let current = semver::Version::parse(crate::updates::CURRENT_VERSION).unwrap();
     let release = semver::Version::new(current.major, current.minor + 1, 0);
     s.available_update = crate::updates::from_tag(&format!("v{release}")).unwrap();
 }
 
+pub fn settings_update_available(s: &mut App) {
+    settings(s);
+    s.settings_section = SettingsSection::About;
+    newer_release(s);
+}
+
 pub fn output_settings(s: &mut App) {
     settings(s);
-    s.settings.layout = crate::output::Layout { filename: crate::output::Filename::TitleArtist, folders: crate::output::Folders::ArtistAlbum, template: String::new() };
+    s.settings.layout = crate::output::Layout { filename: crate::output::Filename::TitleArtist, folders: crate::output::Folders::ArtistAlbum, ..Default::default() };
 }
 
 pub fn template_settings(s: &mut App) {
@@ -838,8 +1132,15 @@ pub fn numbered_output_settings(s: &mut App) {
     s.settings.layout = crate::output::Layout {
         filename: crate::output::Filename::NumberedArtistTitle,
         folders: crate::output::Folders::TrackArtistAlbum,
-        template: String::new(),
+        ..Default::default()
     };
+}
+
+/// Album folders with every touch for finished downloads on.
+pub fn finishing_settings(s: &mut App) {
+    auto_tag_available_settings(s);
+    s.settings.layout = crate::output::Layout { folders: crate::output::Folders::ArtistAlbum, disc_folders: true, ..Default::default() };
+    s.settings.finishing = crate::finishing::Preferences { gain: crate::finishing::Gain::Album, cover_file: true, cover_side: Some(800) };
 }
 
 pub fn auto_tag_available_settings(s: &mut App) {
@@ -861,6 +1162,7 @@ pub fn auto_tag_settings(s: &mut App) {
 
 pub fn settings_without_ffmpeg(s: &mut App) {
     settings(s);
+    s.settings_section = SettingsSection::Helpers;
     if let Some(tools) = &mut s.tools {
         tools.ffmpeg = None;
     }
@@ -868,6 +1170,7 @@ pub fn settings_without_ffmpeg(s: &mut App) {
 
 pub fn settings_without_browser(s: &mut App) {
     settings(s);
+    s.settings_section = SettingsSection::Helpers;
     if let Some(tools) = &mut s.tools {
         tools.browser = None;
     }
@@ -875,6 +1178,7 @@ pub fn settings_without_browser(s: &mut App) {
 
 pub fn settings_helper_overrides(s: &mut App) {
     settings(s);
+    s.settings_section = SettingsSection::Helpers;
     s.settings.helpers.ffmpeg_dir = Some(PathBuf::from("C:/Tools/FFmpeg/bin"));
     s.settings.helpers.browser_executable = Some(PathBuf::from("C:/Tools/CloakBrowser/chrome.exe"));
     s.tools = Some(Tools { ffmpeg: Some("9.0".into()), ffmpeg_managed: None, browser: Some("Custom".into()) });
@@ -902,6 +1206,7 @@ pub fn settings_helper_updates_latest() -> crate::helpers::Latest {
 
 pub fn settings_helper_updates(s: &mut App) {
     settings(s);
+    s.settings_section = SettingsSection::Helpers;
     s.helper_latest = Some(settings_helper_updates_latest());
 }
 
@@ -952,14 +1257,15 @@ pub fn flac_checker_single_spectrum(s: &mut App) {
     s.flac_checker.entries.truncate(1);
 }
 
+pub fn flac_checker_options(s: &mut App) {
+    flac_checker_single_spectrum(s);
+    s.flac_checker.options_open = true;
+    s.flac_checker.look.low = -100;
+}
+
 pub fn flac_checker_detail(s: &mut App) {
     flac_checker_results(s);
     s.flac_checker.open_detail(1, None);
-}
-
-pub fn dropping(s: &mut App) {
-    queue(s);
-    s.drop_over = true;
 }
 
 pub fn imported(s: &mut App) {
@@ -987,12 +1293,13 @@ pub fn notifications(s: &mut App) {
 pub fn loading(s: &mut App) {
     let mut app = App::default();
     app.paths = Paths { root: PathBuf::from("C:/Users/you/AppData/Local/Flacora") };
+    app.settings.output = "C:\\Users\\you\\Music\\Flacora".into();
     *s = app;
 }
 
 pub fn queue_close(s: &mut App) { queue(s); s.confirm_action=Some(crate::app::ConfirmAction::Exit); }
 pub fn queue_cleanup(s: &mut App) { queue(s); s.confirm_action=Some(crate::app::ConfirmAction::ClearUnsuccessful); }
-pub fn settings_automation(s: &mut App) { settings(s); s.settings.destination_services=vec!["qobuz".into(),"tidal".into(),"deezer".into()]; s.settings.force_destination=true; s.settings.downloader_failover=true; }
+pub fn settings_automation(s: &mut App) { settings(s); s.settings_section=SettingsSection::Queue; s.settings.destination_services=vec!["qobuz".into(),"tidal".into(),"deezer".into()]; s.settings.force_destination=true; s.settings.downloader_failover=true; }
 
 pub fn choose_ambiguous(s: &mut App) { choose(s); s.jobs[0].control.ambiguous=true; }
 pub fn downloads_batch_policy(s: &mut App) { downloads_batch_input(s); s.settings.destination_services=vec!["qobuz".into(),"tidal".into()]; s.use_saved_batch_policy(); }

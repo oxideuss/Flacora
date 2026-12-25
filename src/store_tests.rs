@@ -37,16 +37,41 @@ fn download_layout_and_automatic_tagging_default_for_old_settings_and_persist() 
     assert_eq!(settings.layout, crate::output::Layout::default());
     assert!(!settings.auto_tag);
     assert_eq!(settings.lyrics, crate::lyrics::Preferences::default());
+    assert_eq!(settings.finishing, crate::finishing::Preferences::default());
     settings.layout = crate::output::Layout {
         filename: crate::output::Filename::NumberedArtistTitle,
         folders: crate::output::Folders::TrackArtistAlbum,
-        template: String::new(),
+        disc_folders: true,
+        ..Default::default()
     };
+    settings.finishing = crate::finishing::Preferences { gain: crate::finishing::Gain::Album, cover_file: true, cover_side: Some(800) };
     settings.auto_tag = true;
     settings.lyrics.provider = Some("lrclib".into());
     settings.lyrics.embed = true;
     save_settings(&paths, &settings).unwrap();
     assert_eq!(load_settings(&paths), settings);
+}
+
+#[test]
+fn verifier_settings_persist_and_values_that_cannot_be_chosen_get_defaults() {
+    use crate::flac_checker::{Analysis, Look, Palette, Preferences, WindowFunction};
+    let (_guard, paths) = temp_root("verifier");
+    let mut settings = Settings {
+        verifier: Preferences {
+            analysis: Analysis { channel: Some(1), window: 8192, function: WindowFunction::BlackmanHarris },
+            look: Look { low: -100, high: -20, palette: Palette::Heat },
+        },
+        ..Default::default()
+    };
+    save_settings(&paths, &settings).unwrap();
+    assert_eq!(load_settings(&paths), settings);
+    // A bad part leaves the other one alone.
+    let text = fs::read_to_string(paths.settings()).unwrap();
+    fs::write(paths.settings(), text.replace("8192", "7")).unwrap();
+    settings.verifier.analysis = Analysis::default();
+    assert_eq!(load_settings(&paths), settings);
+    fs::write(paths.settings(), r#"{"verifier":{"analysis":{"window":4096},"look":{"low":0,"high":0}}}"#).unwrap();
+    assert_eq!(load_settings(&paths).verifier, Preferences::default());
 }
 
 #[test]
@@ -132,7 +157,7 @@ fn installing_an_updated_package_replaces_the_disabled_package_and_keeps_user_da
     unpack(&old_package, &dir).unwrap();
     let installed = load_installed(&paths).remove(0);
     assert!(installed.manifest.requires_update() && installed.executable().is_none());
-    assert_eq!(check_status(&paths, &HelperPaths::default(), &installed),
+    assert_eq!(check_status(&paths, &HelperPaths::default(), &installed, &runner::JobHandle::detached()),
         ExtensionStatus::Unknown(extensions::PACKAGE_UPDATE_REQUIRED.into()));
 
     let data = paths.data(stable_id);
@@ -454,4 +479,14 @@ fn previous_display_names_do_not_claim_an_unrelated_installation_id() {
     let mut current=crate::fixtures::manifest_json("hera").clone();current["legacy_name_fingerprints"]=serde_json::json!([extensions::identity_fingerprint("Other-Downloader")]);
     let replacement=package_with_manifest(&paths.root,"replacement",&current.to_string(),true);install_file(&paths,&replacement,|_|true).unwrap();
     assert!(paths.extension("other-downloader").exists());assert!(paths.extension("hera").exists());assert_eq!(load_installed(&paths).len(),2);
+}
+
+#[test]
+fn the_volume_is_kept_and_stays_in_range() {
+    let (_guard, paths) = temp_root("volume");
+    assert_eq!(load_settings(&paths).volume, DEFAULT_VOLUME);
+    save_settings(&paths, &Settings { volume: 1.0, ..Settings::default() }).unwrap();
+    assert_eq!(load_settings(&paths).volume, 1.0);
+    fs::write(paths.settings(), r#"{"volume":7}"#).unwrap();
+    assert_eq!(load_settings(&paths).volume, 1.0);
 }

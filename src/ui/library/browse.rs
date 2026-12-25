@@ -1,398 +1,177 @@
-use super::*;
+//! View and filter options, album and artist headings, and the cover grid.
+
+use super::{Acts, want_cover};
+use crate::app::App;
+use crate::compat::TextEdit;
+use crate::library::Entry;
 use crate::library::browse::Group;
+use crate::ui::icons;
+use crate::ui::kit::{self, As, Variant, pal};
+use crate::ui::theme;
+use cpui::{Ui};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn filters(s: &App, k: &Kit) -> El {
-    let group = widgets::segmented(
-        k,
-        "library-group",
-        SegmentedControl::new(
-            &["Tracks", "Albums", "Artists"],
-            Some(s.browse.group as usize),
-        )
-        .label("Group by")
-        .on_pick(|s: &mut App, i, _| {
-            s.browse.group = [Group::Tracks, Group::Albums, Group::Artists][i]
-        }),
-    );
-    let display = widgets::segmented(
-        k,
-        "library-display",
-        SegmentedControl::new(&["List", "Grid"], Some(s.browse.grid as usize))
-            .label("View")
-            .on_pick(|s: &mut App, i, _| s.browse.grid = i == 1),
-    );
-    let mut top = row()
-        .w_full()
-        .gap(FLACORA.spacing.inline)
-        .center_y()
-        .flex_wrap()
-        .child(display)
-        .child(group);
-    for (key, label, value) in [
-        ("favorites", "Favorites", s.browse.favorites),
-        ("duplicates", "Duplicates", s.browse.duplicates),
-    ] {
-        top = top.child(widgets::filter_button(
-            k,
-            format!("library-{key}"),
-            label.into(),
-            value,
-            None,
-            move |s: &mut App, _| {
-                if key == "favorites" {
-                    s.browse.favorites = !value
-                } else {
-                    s.browse.duplicates = !value
-                }
-            },
-        ));
-    }
-    let mut bottom = row()
-        .w_full()
-        .center_y()
-        .gap(FLACORA.spacing.inline)
-        .flex_wrap();
-    let bits: BTreeSet<_> = s
-        .history
-        .iter()
-        .map(|e| e.audio.bits)
-        .filter(|v| *v > 0)
-        .collect();
-    let rates: BTreeSet<_> = s
-        .history
-        .iter()
-        .map(|e| e.audio.sample_rate)
-        .filter(|v| *v > 0)
-        .collect();
-    for n in bits {
-        let checked = s.browse.bits == Some(n);
-        bottom = bottom.child(widgets::filter_button(
-            k,
-            format!("bits-{n}"),
-            format!("{n}-bit"),
-            checked,
-            None,
-            move |s: &mut App, _| s.browse.bits = (!checked).then_some(n),
-        ));
-    }
-    for n in rates {
-        let checked = s.browse.rate == Some(n);
-        bottom = bottom.child(widgets::filter_button(
-            k,
-            format!("rate-{n}"),
-            format!("{} kHz", n as f64 / 1000.),
-            checked,
-            None,
-            move |s: &mut App, _| s.browse.rate = (!checked).then_some(n),
-        ));
-    }
-    if s.browse.filtered() {
-        bottom = bottom.child(widgets::button(
-            k,
-            "library-reset-view",
-            "Clear Filters",
-            Some(&icons::X),
-            ButtonVariant::Ghost,
-            |s: &mut App| s.browse.clear(),
-        ));
-    }
-    card(
-        k,
-        "library-options",
-        col()
-            .w_full()
-            .gap(FLACORA.spacing.inline)
-            .child(top)
-            .child(bottom),
-    )
-}
-
+/// Album or artist headings by position in `entries`, when the library is grouped.
 pub(super) fn headings(s: &App, entries: &[(usize, &Entry)]) -> BTreeMap<usize, String> {
     let mut headings = BTreeMap::new();
     if s.browse.group == Group::Tracks {
         return headings;
     }
-    let totals = if s.browse.group == Group::Albums {
-        s.album_progress()
-    } else {
-        Default::default()
-    };
+    let album = s.browse.group == Group::Albums;
+    let totals = if album { s.album_progress() } else { Default::default() };
+    let key = |e: &Entry| if album { e.album_key() } else { (e.artist.to_lowercase(), String::new()) };
     let mut start = 0;
     while start < entries.len() {
         let e = entries[start].1;
-        let album = s.browse.group == Group::Albums;
-        let key = |e: &Entry| {
-            if album {
-                e.album_key()
-            } else {
-                (e.artist.to_lowercase(), String::new())
-            }
-        };
         let current = key(e);
-        let count = entries[start..]
-            .iter()
-            .take_while(|(_, e)| key(e) == current)
-            .count();
+        let count = entries[start..].iter().take_while(|(_, e)| key(e) == current).count();
         let name = if album {
-            let title = if e.album.is_empty() {
-                "Unknown Album"
-            } else {
-                &e.album
-            };
+            let title = if e.album.is_empty() { "Unknown Album" } else { &e.album };
             format!("{title} · {}", e.album_artist())
         } else if e.artist.is_empty() {
             "Unknown Artist".to_owned()
         } else {
             e.artist.clone()
         };
-        let progress = if album {
-            totals.get(&current).cloned().unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let total = if progress.is_empty() {
-            format!("{count} tracks")
-        } else {
-            progress
-        };
+        let progress = if album { totals.get(&current).cloned().unwrap_or_default() } else { String::new() };
+        let total = if progress.is_empty() { format!("{count} Track{}", if count == 1 { "" } else { "s" }) } else { progress };
         headings.insert(start, format!("{name} · {total}"));
         start += count;
     }
     headings
 }
 
-pub(super) fn heading(k: &Kit, index: usize, label: &str) -> El {
-    text(label.to_owned())
-        .key(format!("library-heading-{index}"))
-        .role("heading")
-        .font(k.ty.body_medium)
-        .color(k.c.text_strong)
-        .py(FLACORA.spacing.inline)
-        .truncate()
+pub(super) fn heading(ui: &mut Ui<'_>, index: usize, label: &str) {
+    let p = pal();
+    ui.key(format!("library-heading-{index}"), |ui| {
+        ui.row().w_fill().px(kit::page_side() + 2.0).pt(14).pb(6).gap(6).items_center().children(|ui| {
+            kit::icon(ui, icons::DISC, 13.0, p.text_dim);
+            kit::section_label(ui, label);
+        });
+    });
 }
 
-pub(super) fn track_actions(s: &App, k: &Kit, index: usize, entry: &Entry) -> El {
-    let label = if entry.favorite {
-        "Remove from Favorites"
-    } else {
-        "Add to Favorites"
-    };
-    let mut controls = row()
-        .w_full()
-        .gap(FLACORA.spacing.inline)
-        .center_y()
-        .flex_wrap()
-        .child(widgets::button(
-            k,
-            &format!("favorite-{index}"),
-            label,
-            Some(if entry.favorite {
-                &icons::CHECK
-            } else {
-                &icons::PLUS
-            }),
-            ButtonVariant::Outline,
-            move |s: &mut App| s.toggle_favorite(index),
-        ));
-    if entry.flac_file().is_some() {
-        controls = controls.child(widgets::button(
-            k,
-            &format!("edit-entry-{index}"),
-            "Edit FLAC",
-            Some(&icons::TAG),
-            ButtonVariant::Outline,
-            move |s: &mut App| s.edit_tracks(Some(index)),
-        ));
-    }
-    let copies = s
-        .history
-        .iter()
-        .enumerate()
-        .filter(|(i, e)| *i != index && !s.entry_is_missing(e) && entry.same_recording(e))
-        .count();
-    if copies > 0 {
-        controls = controls.child(widgets::button(
-            k,
-            &format!("compare-{index}"),
-            &format!("Compare Copies ({})", copies + 1),
-            Some(&icons::COPY),
-            ButtonVariant::Outline,
-            move |s: &mut App| {
-                s.browse.clear();
-                s.browse.duplicates = true;
-                s.browse.open = true;
-                s.browse.grid = false;
-                s.library_service = None;
-                s.library_status_filter = LibraryStatusFilter::All;
-                s.search = rune::TextEdit::default();
-            },
-        ));
-    }
-    if entry.audio.bits == 16
-        && let Some(target) = entry.flac_file()
-    {
-        let mut matched = false;
-        for (other, candidate) in s.history.iter().enumerate().filter(|(_, c)| {
-            c.audio.bits >= 24 && entry.same_recording(c) && !s.entry_is_missing(c)
-        }) {
-            let Some(source) = candidate.flac_file() else {
-                continue;
-            };
-            let plan = crate::library::upgrade::Upgrade {
-                source: source.into(),
-                target: target.into(),
-            };
-            matched = true;
-            let mut label = format!("Upgrade to {}-bit", candidate.audio.bits);
-            let source_name = if candidate.service.is_empty() {
-                &candidate.extension
-            } else {
-                &candidate.service
-            };
-            if !source_name.is_empty() {
-                label.push_str(&format!(" · {source_name}"));
-            }
-            controls = controls.child(
-                widgets::button(
-                    k,
-                    &format!("upgrade-{index}-{other}"),
-                    &label,
-                    Some(&icons::ARROW_UP),
-                    ButtonVariant::Outline,
-                    move |s: &mut App| s.browse.upgrade = Some(plan.clone()),
-                )
-                .help(source.to_owned()),
-            );
-        }
-        if !matched && let Some(host) = crate::extensions::url_host(&entry.url) {
-            let service = s.detect_service(&host).map(|v| v.name);
-            for provider in s
-                .candidates_for(&host)
-                .into_iter()
-                .filter(|item| s.upgrade_picks(item, service).is_some())
-            {
-                let id = provider.manifest.id.clone();
-                controls=controls.child(widgets::button(k,&format!("try-hires-{index}-{id}"),
-                    &format!("Try 24-bit · {}",provider.manifest.name),Some(&icons::CLOUD_DOWNLOAD),ButtonVariant::Outline,
-                    move |s:&mut App|s.request_upgrade(index,&id))
-                    .help("Request a separate 24-bit copy if available. The current file stays in place."));
-            }
-        }
-    }
-    controls
+/// A filter that toggles, with a check while on.
+pub(super) fn chip(ui: &mut Ui<'_>, key: &str, label: &str, on: bool) -> bool {
+    let check = on.then(|| kit::glyph(ui, icons::CHECK, pal().accent));
+    kit::chip(ui, key, label, check.as_ref(), on)
 }
 
-pub(super) fn grid(s: &App, k: &'static Kit, entries: &[(usize, &Entry)]) -> El {
-    let columns = 3;
-    let headings = headings(s, entries);
-    let mut rows = Vec::new();
-    let mut start = 0;
-    while start < entries.len() {
-        let end = (start + 1..(start + columns).min(entries.len()))
-            .find(|i| headings.contains_key(i))
-            .unwrap_or((start + columns).min(entries.len()));
-        rows.push((
-            headings.get(&start).cloned(),
-            entries[start..end]
-                .iter()
-                .map(|(i, _)| *i)
-                .collect::<Vec<_>>(),
-        ));
-        start = end;
-    }
-    let list = col()
-        .key("library-grid")
-        .w_full()
-        .growth(GrowthSpec::default())
-        .virtual_rows(
-            rows.len(),
-            FLACORA.library.estimated_row_height * 2.,
-            |_: &App, r| Cow::Owned(format!("grid-row-{r}")),
-            move |s: &App, r| {
-                let (label, indices) = &rows[r];
-                let mut line = row().w_full().gap(FLACORA.spacing.inline);
-                for &index in indices {
-                    let Some(e) = s.history.get(index) else {
-                        continue;
-                    };
-                    let mut art = cover(
-                        k,
-                        s.image(e.cover.as_deref()),
-                        FLACORA.artwork.catalog_cover,
-                    );
-                    if let Some(path) = e.cover.clone() {
-                        art = art.on_visible(move |s: &mut App, visible, _| {
-                            if visible {
-                                s.request_history_cover(&path)
-                            }
-                        });
+fn option_row(ui: &mut Ui<'_>, label: &str, f: impl FnOnce(&mut Ui<'_>)) {
+    let p = pal();
+    ui.row().w_fill().min_h(theme::ROW).px(14).py(6).gap(10).items_center().children(|ui| {
+        ui.row().w(110).children(|ui| {
+            ui.text(label).text_sm().font_medium().text_color(p.text_muted);
+        });
+        ui.row().w_fill().gap(6).items_center().flex_wrap().children(f);
+    });
+}
+
+pub(super) fn filters(s: &App, ui: &mut Ui<'_>, acts: &mut Acts) {
+    let bits: BTreeSet<_> = s.history.iter().map(|e| e.audio.bits).filter(|v| *v > 0).collect();
+    let rates: BTreeSet<_> = s.history.iter().map(|e| e.audio.sample_rate).filter(|v| *v > 0).collect();
+    ui.key("library-options", |ui| {
+        kit::group(ui, |ui| {
+            option_row(ui, "View", |ui| {
+                let mut grid = s.browse.grid;
+                if kit::tabs(ui, "library-display", "View", &mut grid, &[(false, "List"), (true, "Grid")]) {
+                    acts.push(move |s, _| s.browse.grid = grid);
+                }
+                ui.row().w(1).h(18).mx(4).bg(pal().separator).children(|_| {});
+                let mut group = s.browse.group;
+                if kit::tabs(ui, "library-group", "Group By", &mut group, &[(Group::Tracks, "Tracks"), (Group::Albums, "Albums"), (Group::Artists, "Artists")]) {
+                    acts.push(move |s, _| s.browse.group = group);
+                }
+            });
+            kit::separator(ui);
+            option_row(ui, "Show", |ui| {
+                if chip(ui, "library-favorites", "Favorites", s.browse.favorites) {
+                    acts.push(|s, _| s.browse.favorites = !s.browse.favorites);
+                }
+                if chip(ui, "library-duplicates", "Duplicates", s.browse.duplicates) {
+                    acts.push(|s, _| s.browse.duplicates = !s.browse.duplicates);
+                }
+                if s.browse.filtered() && kit::button(ui, "library-reset-view", "Clear Filters", Some(icons::X), Variant::Ghost).clicked() {
+                    acts.push(|s, _| s.browse.clear());
+                }
+            });
+            if !bits.is_empty() || !rates.is_empty() {
+                kit::separator(ui);
+                option_row(ui, "Quality", |ui| {
+                    for n in bits {
+                        let on = s.browse.bits == Some(n);
+                        if chip(ui, &format!("bits-{n}"), &format!("{n}-bit"), on) {
+                            acts.push(move |s, _| s.browse.bits = (!on).then_some(n));
+                        }
                     }
-                    let selected = s.library_selected.contains(&App::entry_selection_key(e));
-                    let cell = col()
-                        .w(0.)
-                        .grow(1.)
-                        .min_w(0.)
-                        .items_center()
-                        .gap(FLACORA.spacing.small)
-                        .key(format!("grid-track-{index}"))
-                        .role("button")
-                        .label(format!("{} · {}", e.artist, e.title))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .radius(k.radius.md)
-                        .padding(FLACORA.spacing.row)
-                        .fill(if selected { k.c.layer_04 } else { k.c.layer_01 })
-                        .hover(k.c.hover)
-                        .on_press(move |s: &mut App| {
-                            if s.library_select_mode {
-                                s.toggle_library_entry_selected(index);
-                                return;
-                            }
-                            if let Some(e) = s.history.get(index)
-                                && let Some(file) = e.main_file()
-                            {
-                                let target = (e.date, file.to_owned());
-                                s.browse.grid = false;
-                                s.search = rune::TextEdit::new(&e.title);
-                                s.track_inspector = None;
-                                s.toggle_track_inspector(target.0, target.1);
-                            }
-                        })
-                        .child(art)
-                        .child(
-                            text(e.title.clone())
-                                .font(k.ty.body_medium)
-                                .color(k.c.text_strong)
-                                .truncate(),
-                        )
-                        .child(
-                            text(e.artist.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .truncate(),
-                        )
-                        .child(
-                            text(if s.entry_is_missing(e) {
-                                "Missing".into()
-                            } else {
-                                e.quality.clone()
-                            })
-                            .font(k.ty.text_xsmall)
-                            .color(k.c.text_faint)
-                            .truncate(),
-                        );
-                    line = line.child(cell);
+                    for n in rates {
+                        let on = s.browse.rate == Some(n);
+                        if chip(ui, &format!("rate-{n}"), &format!("{} kHz", n as f64 / 1000.), on) {
+                            acts.push(move |s, _| s.browse.rate = (!on).then_some(n));
+                        }
+                    }
+                });
+            }
+        });
+    });
+}
+
+/// One line of cover tiles.
+pub(super) fn grid_row(s: &App, ui: &mut Ui<'_>, acts: &mut Acts, indices: &[usize], columns: usize, tile: f32) {
+    let p = pal();
+    let art = (tile - 20.0).max(60.0);
+    ui.column().w_fill().px(kit::page_side()).pb(super::GAP).children(|ui| {
+        ui.grid_cols(columns as u32).w_fill().gap(super::GAP).children(|ui| {
+            for &index in indices {
+                let Some(e) = s.history.get(index) else { continue };
+                want_cover(s, acts, e);
+                let selected = s.library_selected.contains(&App::entry_selection_key(e));
+                let missing = s.entry_is_missing(e);
+                let key = format!("grid-track-{index}");
+                let name = format!("{} · {}", e.artist, e.title);
+                let what = if s.library_select_mode { As::Toggle(selected) } else { As::Button };
+                let response = kit::keyed(ui, &key, |ui| {
+                    let area = ui
+                        .column()
+                        .w_fill()
+                        .p(10)
+                        .gap(3)
+                        .rounded(theme::RADIUS_GROUP)
+                        .bg(if selected { p.selected } else { p.group })
+                        .border(1, if selected { p.accent.alpha(0.5) } else { p.separator })
+                        .hover(|st| st.bg(if selected { p.selected } else { p.press_over(p.group) }));
+                    kit::press(area, what, theme::RADIUS_GROUP, &name, |ui| {
+                        ui.row().w_fill().pb(5).center().children(|ui| {
+                            kit::cover(ui, s.image(e.cover.as_deref()), art);
+                        });
+                        ui.text(&e.title).font_medium().text_color(p.text).truncate();
+                        ui.text(&e.artist).text_sm().text_color(p.text_muted).truncate();
+                        let quality = if missing { "Missing" } else { e.quality.as_str() };
+                        ui.text(quality).text_size(11).text_color(if missing { p.warning } else { p.text_dim }).truncate();
+                    })
+                });
+                crate::ui::kit::tip(ui, &response, &name);
+                if response.clicked() {
+                    acts.push(move |s, _| {
+                        if s.library_select_mode {
+                            s.toggle_library_entry_selected(index);
+                            return;
+                        }
+                        if let Some(e) = s.history.get(index)
+                            && let Some(file) = e.main_file()
+                        {
+                            let (date, file) = (e.date, file.to_owned());
+                            s.browse.grid = false;
+                            s.search = TextEdit::new(&e.title);
+                            s.track_inspector = None;
+                            s.toggle_track_inspector(date, file);
+                        }
+                    });
                 }
-                for _ in indices.len()..columns {
-                    line = line.child(el().w(0.).grow(1.));
-                }
-                let mut wrap = col().w_full().pb(FLACORA.spacing.inline);
-                if let Some(label) = label {
-                    wrap = wrap.child(heading(k, indices[0], label));
-                }
-                wrap.child(line)
-            },
-        );
-    widgets::page_scroll(k, list)
+            }
+            for _ in indices.len()..columns {
+                ui.row().children(|_| {});
+            }
+        });
+    });
 }

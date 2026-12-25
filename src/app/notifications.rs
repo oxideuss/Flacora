@@ -3,7 +3,7 @@
 use super::App;
 use crate::jobs::Job;
 use crate::library::{self, Entry};
-use rune::Tx;
+use crate::compat::Tx;
 
 #[derive(Clone, Copy)]
 pub enum NotificationKind {
@@ -146,6 +146,12 @@ impl App {
     }
 
     fn notify(&mut self, kind: NotificationKind, message: String) {
+        let (urgent, name) = match kind {
+            NotificationKind::Success => (false, "Success"),
+            NotificationKind::Warning => (true, "Warning"),
+            NotificationKind::Error => (true, "Error"),
+        };
+        self.unsaid.push((urgent, format!("{name}: {message}")));
         let toast = Some(Notification::new(kind, message));
         match kind {
             NotificationKind::Success => self.info = toast,

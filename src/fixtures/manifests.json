@@ -893,6 +893,21 @@
     "args": [
       "{file}"
     ],
+    "options": [
+      {
+        "key": "country",
+        "label": "Catalog Country",
+        "default": "us",
+        "choices": [
+          { "value": "br", "label": "Brazil" },
+          { "value": "fr", "label": "France" },
+          { "value": "jp", "label": "Japan" },
+          { "value": "gb", "label": "United Kingdom" },
+          { "value": "us", "label": "United States" }
+        ],
+        "args": ["--country", "{value}"]
+      }
+    ],
     "catalog": true,
     "catalog_only": true,
     "hosts": [

@@ -1,260 +1,195 @@
+//! The saved shelf (Download Later, saved collections, recent searches) and the actions bar of
+//! an open playlist or album.
+
 use super::*;
 use crate::catalog::shelf::Action;
 
-pub(super) fn panel(s: &App, k: &Kit) -> El {
-    let tabs = widgets::segmented(
-        k,
-        "saved-tabs",
-        crate::astryx::SegmentedControl::new(
-            &["Download Later", "Playlists & Albums", "Recent Searches"],
-            Some(s.catalog.shelf.tab),
-        )
-        .label("Saved Catalog")
-        .on_pick(|s: &mut App, i, _| s.catalog.shelf.tab = i),
-    );
-    let mut top = row()
-        .w_full()
-        .gap(FLACORA.spacing.inline)
-        .center_y()
-        .flex_wrap()
-        .child(tabs);
+pub(super) fn panel(s: &mut App, ui: &mut Ui<'_>) {
+    let p = pal();
+    let tab = s.catalog.shelf.tab;
+    let mut chosen = tab;
+    let (mut clear_searches, mut later_all) = (false, false);
+    let mut search: Option<String> = None;
+    let mut open: Option<usize> = None;
+    let mut remove: Option<usize> = None;
+    let mut intents = Vec::new();
     let saved = &s.settings.saved;
-    let mut rows = col().w_full().gap(FLACORA.spacing.inline);
-    if s.catalog.shelf.tab == 2 {
-        if !saved.searches.is_empty() {
-            top = top.child(widgets::button(
-                k,
-                "clear-searches",
-                "Clear History",
-                Some(&icons::TRASH_2),
-                ButtonVariant::Ghost,
-                |s: &mut App| {
-                    s.settings.saved.searches.clear();
-                    s.save_settings();
-                },
-            ));
+    let watches = tab == 1;
+    ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+        kit::tabs(ui, "saved-tabs", "Saved", &mut chosen, &[(0, "Download Later"), (1, "Playlists & Albums"), (2, "Recent Searches")]);
+        ui.spacer();
+        if tab == 2 && !saved.searches.is_empty() {
+            clear_searches = kit::icon_button_tinted(ui, "clear-searches", icons::TRASH_2, "Clear Recent Searches", p.error).clicked();
         }
-        for (index, term) in saved.searches.iter().enumerate() {
-            let query = term.clone();
-            rows = rows.child(
-                widgets::button(
-                    k,
-                    &format!("recent-{index}"),
-                    term,
-                    Some(&icons::SEARCH),
-                    ButtonVariant::Ghost,
-                    move |s: &mut App| {
-                        s.catalog.input = rune::TextEdit::new(&query);
-                        s.catalog.shelf.open = false;
-                        s.submit_catalog();
-                    },
-                )
-                .self_start(),
-            );
+        if tab == 0 && !saved.later.is_empty() {
+            later_all = kit::button(ui, "later-all", "To Downloads", Some(icons::ARROW_RIGHT), Variant::Primary).clicked();
         }
-    } else {
-        let watches = s.catalog.shelf.tab == 1;
-        let records = if watches {
-            &saved.collections
-        } else {
-            &saved.later
-        };
-        if !watches && !records.is_empty() {
-            top = top.child(widgets::button(
-                k,
-                "later-all",
-                "To Downloads",
-                Some(&icons::ARROW_RIGHT),
-                ButtonVariant::Submit,
-                App::prepare_later,
-            ));
-        }
-        for (i, item) in records.iter().enumerate() {
-            let url = item.url.clone();
-            let title = if watches {
-                format!("{} · {} tracks", item.title, item.tracks.len())
-            } else {
-                item.title.clone()
-            };
-            let open = widgets::button(
-                k,
-                &format!("saved-open-{i}"),
-                if watches { "Sync" } else { "To Downloads" },
-                Some(if watches {
-                    &icons::REFRESH_CW
-                } else {
-                    &icons::ARROW_RIGHT
-                }),
-                ButtonVariant::Outline,
-                move |s: &mut App| {
-                    if watches {
-                        s.sync_collection(i);
-                    } else {
-                        let draft = s.url.text.trim();
-                        if !draft.split_whitespace().any(|v| v == url) {
-                            s.url = rune::TextEdit::new(format!("{draft} {url}").trim());
-                        }
-                        s.page = Page::Downloads;
-                        s.batch_destination = None;
-                    }
-                },
-            );
-            let remove = widgets::danger_icon_button(
-                k,
-                &format!("saved-remove-{i}"),
-                &icons::X,
-                "Remove from Saved",
-                move |s: &mut App| {
-                    let list = if watches {
-                        &mut s.settings.saved.collections
-                    } else {
-                        &mut s.settings.saved.later
-                    };
-                    if i < list.len() {
-                        list.remove(i);
-                        s.save_settings();
-                    }
-                },
-            );
-            rows = rows.child(
-                row()
-                    .key(format!("saved-{i}"))
-                    .w_full()
-                    .center_y()
-                    .gap(FLACORA.spacing.inline)
-                    .child(
-                        text(title)
-                            .font(k.ty.body_medium)
-                            .color(k.c.text_strong)
-                            .grow(1.)
-                            .min_w(0.)
-                            .truncate()
-                            .help(item.url.clone()),
-                    )
-                    .child(open)
-                    .child(remove),
-            );
-        }
-    }
-    let (count, hint) = match s.catalog.shelf.tab {
-        2 => (
-            saved.searches.len(),
-            "Your recent searches will appear here.",
-        ),
+    });
+    let (count, glyph, title, hint) = match tab {
+        2 => (saved.searches.len(), icons::SEARCH, "No Recent Searches", "Your recent searches will appear here."),
         1 => (
             saved.collections.len(),
+            icons::LIST_MUSIC,
+            "No Saved Collections",
             "Open a playlist or album and choose Save Collection to check for new tracks later.",
         ),
-        _ => (
-            saved.later.len(),
-            "Use the clock beside a catalog track to save it for later.",
-        ),
+        _ => (saved.later.len(), icons::BOOKMARK, "Nothing Saved for Later", "Use the bookmark beside a catalog track to save it for later."),
     };
     if count == 0 {
-        rows = rows.child(text(hint).font(k.ty.body).color(k.c.text_muted).wrap());
+        ui.key(("saved-empty", tab), |ui| kit::empty(ui, glyph, title, hint, |_| {}));
+    } else if tab == 2 {
+        kit::group(ui, |ui| {
+            for (i, term) in saved.searches.iter().enumerate() {
+                if i > 0 {
+                    kit::separator(ui);
+                }
+                let response = kit::pressable(ui, format!("recent-{i}"), As::Button, format_args!("Search for {term}"), |ui| {
+                    kit::icon(ui, icons::SEARCH, 14.0, p.text_muted);
+                    ui.text(term).text_color(p.text).truncate().w_fill();
+                    kit::icon(ui, icons::ARROW_RIGHT, 14.0, p.text_dim);
+                });
+                if response.clicked() {
+                    search = Some(term.clone());
+                }
+            }
+        });
+    } else {
+        let records = if watches { &saved.collections } else { &saved.later };
+        kit::group(ui, |ui| {
+            for (i, item) in records.iter().enumerate() {
+                if i > 0 {
+                    kit::separator(ui);
+                }
+                ui.key(format!("saved-{i}"), |ui| {
+                    kit::list_row(ui, |ui| {
+                        let image = item.artwork.as_deref().and_then(|url| s.catalog.artwork(url)).cloned();
+                        let glyph = if watches { icons::LIST_MUSIC } else { icons::MUSIC };
+                        let cover = art(ui, "saved-artwork", image.as_ref(), glyph, theme::LEAD, false);
+                        if image.is_none()
+                            && let Some(url) = &item.artwork
+                        {
+                            want_art(ui, &cover, url, i, &mut intents);
+                        }
+                        ui.column().w_fill().gap(2).layout_priority(0.5).children(|ui| {
+                            ui.text(&item.title).font_medium().text_color(p.text).truncate();
+                            ui.text(&item.url).text_sm().text_color(p.text_dim).truncate();
+                        });
+                        if watches {
+                            kit::pill(ui, &format!("{} Tracks", item.tracks.len()), Tone::Neutral);
+                        }
+                        let (label, glyph) = if watches { ("Sync", icons::REFRESH_CW) } else { ("To Downloads", icons::ARROW_RIGHT) };
+                        if kit::button(ui, &format!("saved-open-{i}"), label, Some(glyph), Variant::Outline).clicked() {
+                            open = Some(i);
+                        }
+                        if kit::icon_button_tinted(ui, &format!("saved-remove-{i}"), icons::TRASH_2, "Remove from Saved", p.error).clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
+            }
+        });
     }
-    col()
-        .w_full()
-        .grow(1.)
-        .min_h(0.)
-        .gap(FLACORA.spacing.section)
-        .child(top)
-        .child(widgets::page_scroll(k, rows))
+
+    apply(s, intents);
+    if chosen != tab {
+        s.catalog.shelf.tab = chosen;
+    }
+    if clear_searches {
+        s.settings.saved.searches.clear();
+        s.save_settings();
+    }
+    if later_all {
+        s.prepare_later();
+    }
+    if let Some(query) = search {
+        s.catalog.input = TextEdit::new(&query);
+        s.catalog.shelf.open = false;
+        s.submit_catalog();
+    }
+    if let Some(i) = open {
+        if watches {
+            s.sync_collection(i);
+        } else if let Some(url) = s.settings.saved.later.get(i).map(|b| b.url.clone()) {
+            let draft = s.url.text.trim().to_owned();
+            if !draft.split_whitespace().any(|v| v == url) {
+                s.url = TextEdit::new(format!("{draft} {url}").trim());
+            }
+            s.page = Page::Downloads;
+            s.batch_destination = None;
+        }
+    }
+    if let Some(i) = remove {
+        let list = if watches { &mut s.settings.saved.collections } else { &mut s.settings.saved.later };
+        if i < list.len() {
+            list.remove(i);
+            s.save_settings();
+        }
+    }
 }
 
-pub(super) fn collection(s: &App, k: &Kit, result: &ResultPage) -> El {
-    let url = s.catalog.collection_url().unwrap_or_default();
+/// Library coverage of an open collection and its Download Missing, Save and export actions.
+pub(super) fn collection(s: &mut App, ui: &mut Ui<'_>, tx: &mut Tx, result: &ResultPage) {
+    let p = pal();
+    let url = s.catalog.collection_url().unwrap_or_default().to_owned();
     let saved = s.settings.saved.collections.iter().any(|w| w.url == url);
-    let mut bar = row()
-        .key("collection-actions")
-        .w_full()
-        .center_y()
-        .gap(FLACORA.spacing.inline)
-        .flex_wrap();
     let library = s.library_url_set();
+    let total = result.items.iter().filter(|i| i.kind == Kind::Track).count();
     let count = result
         .items
         .iter()
         .filter(|i| i.kind == Kind::Track && library.contains(&crate::destination::canonical(&i.url)))
         .count();
-    let total = result
-        .items
-        .iter()
-        .filter(|i| i.kind == Kind::Track)
-        .count();
-    let label = if result.next.is_some() {
-        format!("{count}/{total} loaded in Library")
-    } else {
-        format!("{count}/{total} in Library")
-    };
-    bar = bar
-        .child(
-            text(label)
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted)
-                .grow(1.)
-                .min_w(0.),
-        )
-        .child(
-            widgets::button(
-                k,
-                "catalog-missing",
-                "Download Missing",
-                Some(&icons::DOWNLOAD),
-                ButtonVariant::Outline,
-                |s: &mut App| s.collect_catalog(Action::Missing),
-            )
-            .disabled(s.catalog.busy() || (total == count && result.next.is_none())),
-        )
-        .child(
-            widgets::button(
-                k,
-                "catalog-save-list",
-                if saved {
-                    "Check for Updates"
-                } else {
-                    "Save Collection"
-                },
-                Some(&icons::REFRESH_CW),
-                ButtonVariant::Outline,
-                move |s: &mut App| {
-                    if saved {
-                        if let Some(i) = s
-                            .settings
-                            .saved
-                            .collections
-                            .iter()
-                            .position(|b| Some(b.url.as_str()) == s.catalog.collection_url())
-                        {
-                            s.sync_collection(i);
-                        }
-                    } else {
-                        s.collect_catalog(Action::Save);
-                    }
-                },
-            )
-            .disabled(s.catalog.busy()),
-        );
-    if count > 0 {
-        bar = bar.child(
-            Button::new("M3U8")
-                .icon(&icons::FILE_UP)
-                .variant(ButtonVariant::Ghost)
-                .help("Export available tracks in catalog order")
-                .on_press_tx(App::export_catalog_playlist)
-                .action()
-                .build(k)
-                .key("catalog-export")
-                .disabled(result.next.is_some()),
-        );
+    let label = if result.next.is_some() { format!("{count}/{total} Loaded in Library") } else { format!("{count}/{total} in Library") };
+    let busy = s.catalog.busy();
+    let updates = s.catalog.shelf.updates.clone();
+    let (mut missing, mut save, mut export) = (false, false, false);
+    ui.key("collection-actions", |ui| {
+        ui.column().w_fill().gap(8).p(12).bg(p.group).border(1, p.separator).rounded(theme::RADIUS_GROUP).children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                kit::icon(ui, icons::LIBRARY, 16.0, p.text_muted);
+                ui.column().w_fill().gap(4).layout_priority(0.5).children(|ui| {
+                    ui.text(&label).text_sm().font_medium().text_color(p.text).truncate();
+                    let fraction = if total == 0 { 0.0 } else { count as f32 / total as f32 };
+                    ui.row().w_fill().max_w(260).children(|ui| kit::progress(ui, Some(fraction)));
+                });
+                missing = kit::button_if(
+                    ui,
+                    "catalog-missing",
+                    "Download Missing",
+                    Some(icons::DOWNLOAD),
+                    Variant::Outline,
+                    !(busy || (total == count && result.next.is_none())),
+                );
+                save = kit::button_if(
+                    ui,
+                    "catalog-save-list",
+                    if saved { "Check for Updates" } else { "Save Collection" },
+                    Some(if saved { icons::REFRESH_CW } else { icons::BOOKMARK }),
+                    Variant::Outline,
+                    !busy,
+                );
+                if count > 0 {
+                    export = kit::button_if(ui, "catalog-export", "M3U8", Some(icons::FILE_UP), Variant::Ghost, result.next.is_none());
+                }
+            });
+            if let Some(message) = &updates {
+                ui.key("catalog-added", |ui| kit::status(ui, message, Tone::Accent));
+            }
+        });
+    });
+    if missing {
+        s.collect_catalog(Action::Missing);
     }
-    if let Some(message) = &s.catalog.shelf.updates {
-        bar = bar.child(
-            text(message.clone())
-                .key("catalog-added")
-                .font(k.ty.small)
-                .color(k.c.info.fg),
-        );
+    if save {
+        if saved {
+            if let Some(i) = s.settings.saved.collections.iter().position(|b| Some(b.url.as_str()) == s.catalog.collection_url()) {
+                s.sync_collection(i);
+            }
+        } else {
+            s.collect_catalog(Action::Save);
+        }
     }
-    bar
+    if export {
+        s.export_catalog_playlist(tx);
+    }
 }

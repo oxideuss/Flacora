@@ -56,7 +56,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libwayland-dev libxkbcommon-dev libfontconfig1-dev libdbus-1-dev libudev-dev libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y build-essential pkg-config libwayland-dev libxkbcommon-dev libfontconfig1-dev libdbus-1-dev libudev-dev libasound2-dev
       - name: Install AppImage tool
         if: runner.os == 'Linux'
         run: |

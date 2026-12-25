@@ -2,7 +2,7 @@
 //! so extensions never fight over the shared browser.
 
 use crate::{
-    app::{App, Msg, Page},
+    app::{App, Msg},
     extensions::{self, Fill, Kind},
     library::{self, Entry},
     output::Layout,
@@ -20,6 +20,9 @@ use std::{
 
 /// Log lines kept per job.
 const LOG_LIMIT: usize = 400;
+
+/// Tag and lyrics lookups that run at once beside the downloads, unless more downloads may.
+pub const MAX_LOOKUPS: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Status {
@@ -43,6 +46,15 @@ pub struct Choice {
     pub downloader_name: String,
 }
 
+/// Another way to get a track whose job failed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Alternative {
+    /// Another downloader for the same service, or the track on another service.
+    Download(Choice),
+    /// A resolver (id and name) that can look for the track on other services.
+    Find(String, String),
+}
+
 pub struct Job {
     pub id: u64,
     pub original_url: String,
@@ -61,6 +73,7 @@ pub struct Job {
     pub layout: Layout,
     pub auto_tag: bool,
     pub lyrics: crate::lyrics::Preferences,
+    pub finishing: crate::finishing::Preferences,
     pub lyrics_outcome: Option<crate::lyrics::Outcome>,
     pub staging: Option<tempfile::TempDir>,
     pub status: Status,
@@ -120,6 +133,7 @@ impl Job {
             layout: settings.layout.clone(),
             auto_tag: settings.auto_tag,
             lyrics: settings.lyrics.clone(),
+            finishing: settings.finishing.clone(),
             lyrics_outcome: None,
             staging: None,
             lookup_file: None,
@@ -149,8 +163,19 @@ impl Job {
         self.status == Status::Running
     }
 
+    /// Whether it fetches tags or lyrics for a Library track instead of downloading one.
+    pub fn is_lookup(&self) -> bool {
+        self.lookup_file.is_some()
+    }
+
     pub fn is_finished(&self) -> bool {
         matches!(self.status, Status::Done | Status::Failed(_) | Status::Cancelled | Status::Interrupted)
+    }
+
+    /// Whether its extension still has work to do. A resolver whose links wait for a choice has
+    /// done its part.
+    pub fn needs_extension(&self) -> bool {
+        !self.is_finished() && self.status != Status::Choosing
     }
 
     /// The main saved audio file.
@@ -346,6 +371,7 @@ impl App {
                 job.batch_service = batch_service;
                 if batch_manual {job.control.destinations.clear();}
             }
+            self.forget_later(&job.original_url);
             self.jobs.push(job);
             added += 1;
         }
@@ -384,9 +410,9 @@ impl App {
             return;
         }
         let Some(job) = self.lookup_job(&entry, extension, true) else { return };
+        self.watched_lookups.push(job.id);
         self.jobs.push(job);
         self.lookup_picker = None;
-        self.page = Page::Downloads;
         self.pump();
     }
 
@@ -417,6 +443,7 @@ impl App {
         let mut added = 0usize;
         for entry in selected_entries {
             if let Some(job) = self.lookup_job(&entry, extension.clone(), false) {
+                self.watched_lookups.push(job.id);
                 self.jobs.push(job);
                 added += 1;
             }
@@ -430,7 +457,6 @@ impl App {
                 if added == 1 { "" } else { "s" },
                 extension.manifest.name
             ));
-            self.page = Page::Downloads;
             self.pump();
         } else {
             self.warn("No eligible FLAC tracks were queued.");
@@ -466,6 +492,7 @@ impl App {
             job.title = Some(title.clone());
             format!("\"{title}\"")
         };
+        self.forget_later(&job.original_url);
         self.jobs.push(job);
         self.success(format!("Queued {label} for download"));
         self.pump();
@@ -506,41 +533,132 @@ impl App {
         })
     }
 
-    /// Starts queued jobs up to `max_concurrent_jobs`, keeping browser-backed extensions serialized
+    /// The unfinished or failed lookup to show on a Library row: the newest that is still going,
+    /// else a failure no later lookup of the same kind has replaced.
+    pub fn entry_lookup(&self, entry: &Entry) -> Option<&Job> {
+        if !self.jobs.iter().any(|job| job.is_lookup() && job.status != Status::Done) {
+            return None;
+        }
+        let file = std::path::absolute(entry.flac_file()?).ok()?;
+        let lookups = || self.jobs.iter().filter(|job| job.lookup_file.as_ref() == Some(&file));
+        lookups().rfind(|job| !job.is_finished()).or_else(|| {
+            lookups().rfind(|job| {
+                let newest = lookups().filter(|other| other.extension.manifest.kind == job.extension.manifest.kind).map(|other| other.id).max();
+                matches!(job.status, Status::Failed(_) | Status::Interrupted) && newest == Some(job.id)
+            })
+        })
+    }
+
+    /// Runs a lookup again from the Library and reports its result there.
+    pub fn retry_lookup(&mut self, job_id: u64) {
+        self.retry_job(job_id);
+        if self.jobs.iter().any(|job| job.id == job_id && !job.is_finished()) && !self.watched_lookups.contains(&job_id) {
+            self.watched_lookups.push(job_id);
+        }
+    }
+
+    /// The jobs the Downloads page shows. Lookups stay with their track in the Library.
+    pub fn downloads(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().filter(|job| !job.is_lookup())
+    }
+
+    /// Drops lookups the Library no longer shows: saved and cancelled ones, and failures a
+    /// newer lookup of the same kind has replaced.
+    fn prune_lookups(&mut self) {
+        let dropped: Vec<u64> = self.jobs.iter()
+            .filter(|job| job.is_lookup() && job.is_finished() && job.control.recovery.is_none() && !self.watched_lookups.contains(&job.id))
+            .filter(|job| matches!(job.status, Status::Done | Status::Cancelled) || self.jobs.iter().any(|other| {
+                other.id > job.id && other.lookup_file == job.lookup_file && other.extension.manifest.kind == job.extension.manifest.kind
+            }))
+            .map(|job| job.id)
+            .collect();
+        if !dropped.is_empty() {
+            self.jobs.retain(|job| !dropped.contains(&job.id));
+            self.checkpoint_queue();
+        }
+    }
+
+    /// Reports the lookups started from the Library once all of them have finished.
+    pub(crate) fn poll_lookups(&mut self) {
+        self.prune_lookups();
+        let watched = |job: &&Job| self.watched_lookups.contains(&job.id);
+        if self.watched_lookups.is_empty() || self.jobs.iter().filter(watched).any(|job| !job.is_finished()) {
+            return;
+        }
+        let jobs: Vec<&Job> = self.jobs.iter().filter(watched).collect();
+        let done = jobs.iter().filter(|job| job.status == Status::Done).count();
+        let failed = jobs.iter().filter(|job| matches!(job.status, Status::Failed(_) | Status::Interrupted)).count();
+        let single = match jobs.as_slice() {
+            [job] => {
+                let title = job.title.as_deref().unwrap_or("this track");
+                let lyrics = job.extension.manifest.kind == Kind::Lyrics;
+                match &job.status {
+                    Status::Done if job.lyrics_outcome == Some(crate::lyrics::Outcome::Preserved) => {
+                        Some(format!("Lyrics saved. Kept the ones already in \"{title}\""))
+                    }
+                    Status::Done if lyrics => Some(format!("Lyrics added to \"{title}\"")),
+                    Status::Done => Some(format!("Tags updated for \"{title}\"")),
+                    Status::Failed(error) => Some(format!("Could not get {} for \"{title}\": {error}", if lyrics { "lyrics" } else { "tags" })),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        self.watched_lookups.clear();
+        if done + failed == 0 {
+            return;
+        }
+        let message = single.unwrap_or_else(|| format!("Lookup finished. {done} done, {failed} failed"));
+        if failed == 0 {
+            self.success(message);
+        } else if done == 0 {
+            self.error(message);
+        } else {
+            self.warn(message);
+        }
+    }
+
+    /// The first queued job with a free slot. One extension runs no more lookups at once than
+    /// `max_concurrent_jobs`, so a batch does not flood its service.
+    pub(crate) fn next_startable(&self) -> Option<usize> {
+        let held = self.automation.start.is_some() || self.queue_paused;
+        let limit = self.settings.max_concurrent_jobs.clamp(1, 4);
+        let running = |lookup: bool| self.jobs.iter().filter(move |j| j.is_running() && j.is_lookup() == lookup);
+        let downloads_full = held || running(false).count() >= limit;
+        let lookups_full = running(true).count() >= limit.max(MAX_LOOKUPS);
+        let browser_busy = self.jobs.iter().any(|j| j.is_running() && j.extension.manifest.browser)
+            || self.installed.iter().any(|i| {
+                i.manifest.browser && !i.manifest.status.is_empty() && self.checking.contains_key(&i.manifest.id)
+            });
+        self.jobs.iter().enumerate().position(|(index, job)| {
+            let id = &job.extension.manifest.id;
+            if job.status != Status::Queued || self.provider_cooling_down(id) || self.lookup_blocked(index) {
+                return false;
+            }
+            let full = if job.is_lookup() {
+                lookups_full || running(true).filter(|other| other.extension.manifest.id == *id).count() >= limit
+            } else {
+                downloads_full
+            };
+            let live = self.installed.iter().find(|i| i.manifest.id == *id);
+            let needs_browser = live.map_or(job.extension.manifest.browser, |i| i.manifest.browser);
+            !full && !(needs_browser && browser_busy)
+        })
+    }
+
+    /// Starts queued jobs: downloads up to `max_concurrent_jobs`, and lookups in slots of their own
+    /// that a paused or scheduled queue does not hold back. Keeps browser-backed extensions serialized
     /// against both running browser jobs and active browser status checks.
     pub fn pump(&mut self) {
         self.promote_due_retries(now());
         self.checkpoint_queue();
-        if self.automation.start.is_some() || self.queue_paused || self.queue_error.is_some() || self.queue_saving || self.importing > 0 || self.link.is_none() {
+        if self.queue_error.is_some() || self.queue_saving || self.importing > 0 || self.link.is_none() {
             return;
         }
-        let limit = self.settings.max_concurrent_jobs.clamp(1, 4);
         loop {
             self.checkpoint_queue();
             if self.queue_saving { return; }
-            let running = self.jobs.iter().filter(|j| j.is_running()).count();
-            if running >= limit {
-                return;
-            }
-            let browser_busy = self.jobs.iter().any(|j| j.is_running() && j.extension.manifest.browser)
-                || self.installed.iter().any(|i| {
-                    i.manifest.browser && !i.manifest.status.is_empty() && self.checking.contains_key(&i.manifest.id)
-                });
-            let mut next_index = None;
-            for (index, job) in self.jobs.iter().enumerate() {
-                if job.status != Status::Queued || self.provider_cooling_down(&job.extension.manifest.id) || self.lookup_blocked(index) {
-                    continue;
-                }
-                let id = &job.extension.manifest.id;
-                let live = self.installed.iter().find(|i| i.manifest.id == *id);
-                let needs_browser = live.map_or(job.extension.manifest.browser, |i| i.manifest.browser);
-                if needs_browser && browser_busy {
-                    continue;
-                }
-                next_index = Some(index);
-                break;
-            }
-            let Some(index) = next_index else { return };
+            let Some(index) = self.next_startable() else { return };
             let id = self.jobs[index].extension.manifest.id.clone();
             if self.settings.disabled.contains(&id) {
                 self.jobs[index].status=Status::Failed(format!("Enable {} to run this job.",self.jobs[index].extension.manifest.name));
@@ -828,6 +946,10 @@ impl App {
                     }
                 }
                 Err(error) => {
+                    // This warning says more than the lookup's own result would.
+                    if self.watched_lookups == [id] {
+                        self.watched_lookups.clear();
+                    }
                     let message = format!("Lyrics saved separately. Could not embed them: {error}");
                     job.log.push(message.clone());
                     self.warn(message);
@@ -842,6 +964,7 @@ impl App {
         job.handle = None;
         let cancelled = job.cancelling;
         let is_downloader = job.extension.manifest.kind == Kind::Downloader;
+        let lyrics_for = (job.extension.manifest.kind == Kind::Lyrics).then(|| job.lookup_file.clone()).flatten();
         job.cancelling = false;
         job.stage = None;
         if cancelled {
@@ -859,6 +982,9 @@ impl App {
                     self.record(job_id);
                 } else {
                     self.refresh_library_files();
+                }
+                if let Some(file) = lyrics_for {
+                    self.reload_player_lyrics(&file);
                 }
             }
             Err(error) => job.status = Status::Failed(error),
@@ -980,6 +1106,14 @@ impl App {
 
     fn offer_choices(&mut self, job_id: u64) {
         let Some(index) = self.jobs.iter().position(|j| j.id == job_id) else { return };
+        let tried = self.jobs[index].control.services_tried.clone();
+        if !tried.is_empty() {
+            let links = std::mem::take(&mut self.jobs[index].links);
+            self.jobs[index].links = links.into_iter().filter(|(_, url)| {
+                let service = extensions::url_host(url).and_then(|host| self.detect_service(&host));
+                service.is_none_or(|service| !tried.iter().any(|key| key == service.key))
+            }).collect();
+        }
         let choices = self.download_choices(&self.jobs[index].links);
         let has_downloader = self.enabled_extensions().any(|item| item.manifest.kind == Kind::Downloader && !item.manifest.requires_update());
         let resolver = self.jobs[index].extension.manifest.name.clone();
@@ -1000,6 +1134,95 @@ impl App {
         job.status = Status::Choosing;
         if self.importing == 0 {
             self.apply_batch_service(index);
+        }
+    }
+
+    /// The other ways to get the track of a failed download, for the user to pick from.
+    pub fn alternatives(&self, job: &Job) -> Vec<Alternative> {
+        if !matches!(job.status, Status::Failed(_)) || job.is_lookup() || job.control.recovery.is_some() {
+            return Vec::new();
+        }
+        let current = &job.extension.manifest;
+        let mut found = Vec::new();
+        if current.kind == Kind::Downloader {
+            let host = extensions::url_host(&job.url).unwrap_or_default();
+            if let Some(service) = self.detect_service(&host) {
+                found.extend(self.candidates_for(&host).into_iter().filter(|item| item.manifest.id != current.id).map(|item| {
+                    Alternative::Download(Choice {
+                        service,
+                        url: job.url.clone(),
+                        downloader: item.manifest.id.clone(),
+                        downloader_name: item.manifest.name.clone(),
+                    })
+                }));
+            }
+            found.extend(self.download_choices(&job.links).into_iter().filter(|choice| Some(choice.service) != job.service).map(Alternative::Download));
+            if !job.links.is_empty() {
+                return found;
+            }
+        }
+        let host = extensions::url_host(&job.original_url).unwrap_or_default();
+        let preferred = self.settings.preferred.get(crate::app::RESOLVER_KEY);
+        let mut resolvers = self.resolvers_for(&host);
+        resolvers.retain(|item| item.manifest.id != current.id);
+        resolvers.sort_by_key(|item| Some(&item.manifest.id) != preferred);
+        // A failed resolver leaves each other one to try; a failed download needs just one.
+        let limit = if current.kind == Kind::Resolver { resolvers.len() } else { 1 };
+        found.extend(resolvers.into_iter().take(limit).map(|item| Alternative::Find(item.manifest.id.clone(), item.manifest.name.clone())));
+        found
+    }
+
+    /// Runs a failed job again the way the user picked.
+    pub fn try_alternative(&mut self, job_id: u64, alternative: &Alternative) {
+        if self.wait_for_import() {
+            return;
+        }
+        let Some(index) = self.jobs.iter().position(|job| job.id == job_id) else { return };
+        if !self.alternatives(&self.jobs[index]).contains(alternative) {
+            return;
+        }
+        let id = match alternative {
+            Alternative::Download(choice) => &choice.downloader,
+            Alternative::Find(id, _) => id,
+        };
+        let Some(extension) = self.enabled_extensions().find(|item| item.manifest.id == *id).cloned() else { return };
+        let original = extensions::url_host(&self.jobs[index].original_url).and_then(|host| self.detect_service(&host));
+        let picks: Vec<usize> = extension.manifest.options.iter().map(|option| self.pick_index(id, option)).collect();
+        let job = &mut self.jobs[index];
+        let failed = job.service.filter(|_| job.extension.manifest.kind == Kind::Downloader);
+        reset_job_for_retry(job);
+        job.control.checkpoint = None;
+        job.options_need_review = false;
+        job.option_values = option_values(&extension.manifest, &picks);
+        match alternative {
+            Alternative::Download(choice) => {
+                job.log.push(format!("Trying {} with {}", choice.service.name, choice.downloader_name));
+                job.service = Some(choice.service);
+                job.url = choice.url.clone();
+                (job.control.quality, job.control.allow_lower_quality) = extension.manifest.requested_audio_quality(&picks, Some(choice.service.name));
+            }
+            Alternative::Find(_, name) => {
+                job.log.push(format!("Looking for the track on other services with {name}"));
+                job.service = original;
+                job.url = job.original_url.clone();
+                job.resolved = None;
+                (job.control.quality, job.control.allow_lower_quality) = (None, false);
+                // The result waits for the user, without the service that just failed.
+                job.batch_service = None;
+                job.control.destinations.clear();
+                job.control.services_tried.extend(failed.map(|service| service.key.to_owned()));
+            }
+        }
+        job.picks = picks;
+        job.extension = extension;
+        self.pump();
+    }
+
+    /// Gives up on a failed job but keeps it in the list, where it can be started again.
+    pub fn dismiss_failure(&mut self, job_id: u64) {
+        if let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id && matches!(job.status, Status::Failed(_))) {
+            job.status = Status::Cancelled;
+            self.checkpoint_queue();
         }
     }
 
@@ -1114,6 +1337,7 @@ impl App {
                 self.warn("The selected lyrics extension is unavailable. Choose another in Settings.");
             }
         }
+        self.finish_download(job_id);
         self.history.insert(0, entry);
         self.save_history();
         self.refresh_library_files();
@@ -1207,7 +1431,7 @@ impl App {
 
     pub fn move_job_to_top(&mut self, job_id: u64) {
         let Some(pos) = self.jobs.iter().position(|j| j.id == job_id && j.status == Status::Queued) else { return };
-        let first_queued = self.jobs.iter().position(|j| j.status == Status::Queued).unwrap_or(pos);
+        let first_queued = self.jobs.iter().position(|j| j.status == Status::Queued && !j.is_lookup()).unwrap_or(pos);
         if pos > first_queued {
             let job = self.jobs.remove(pos);
             self.jobs.insert(first_queued, job);
@@ -1250,7 +1474,10 @@ impl App {
     }
 
     pub fn remove_job(&mut self, job_id: u64) {
-        self.jobs.retain(|j| j.id != job_id || j.is_running());
+        let Some(index) = self.jobs.iter().position(|job| job.id == job_id && !job.is_running()) else { return };
+        let job = self.jobs.remove(index);
+        // Remove takes the place of Cancel in a row, so a second click can land on it.
+        self.success_undo("Removed from the list", crate::app::UndoAction::FinishedJobs(vec![job]));
         self.checkpoint_queue();
     }
 
@@ -1258,7 +1485,7 @@ impl App {
         let mut kept = Vec::with_capacity(self.jobs.len());
         let mut removed = Vec::new();
         for job in self.jobs.drain(..) {
-            if job.status == Status::Done {
+            if job.status == Status::Done && !job.is_lookup() {
                 removed.push(job);
             } else {
                 kept.push(job);
@@ -1279,7 +1506,7 @@ impl App {
         let mut kept = Vec::new();
         let mut removed = Vec::new();
         for job in self.jobs.drain(..) {
-            if matches!(job.status, Status::Failed(_) | Status::Cancelled | Status::Interrupted) { removed.push(job); } else { kept.push(job); }
+            if !job.is_lookup() && matches!(job.status, Status::Failed(_) | Status::Cancelled | Status::Interrupted) { removed.push(job); } else { kept.push(job); }
         }
         self.jobs = kept;
         if !removed.is_empty() { self.success_undo(format!("Removed {} unsuccessful jobs", removed.len()), crate::app::UndoAction::FinishedJobs(removed)); }
@@ -1288,8 +1515,7 @@ impl App {
 
     pub fn cancel_all_jobs(&mut self) {
         let ids: Vec<u64> = self
-            .jobs
-            .iter()
+            .downloads()
             .filter(|j| matches!(j.status, Status::Queued | Status::Running | Status::Choosing | Status::WaitingRetry))
             .map(|j| j.id)
             .collect();
@@ -1302,7 +1528,7 @@ impl App {
         if self.wait_for_import() {
             return;
         }
-        let ids: Vec<u64> = self.jobs.iter().filter(|job| matches!(job.status, Status::Failed(_) | Status::Cancelled | Status::Interrupted)
+        let ids: Vec<u64> = self.downloads().filter(|job| matches!(job.status, Status::Failed(_) | Status::Cancelled | Status::Interrupted)
             && !job.options_need_review).map(|job| job.id).collect();
         for id in ids { self.retry_job(id); }
     }
@@ -1326,8 +1552,7 @@ impl App {
     }
 
     pub fn failed_urls(&self) -> Vec<String> {
-        self.jobs
-            .iter()
+        self.downloads()
             .filter(|j| matches!(j.status, Status::Failed(_)))
             .map(|j| j.original_url.clone())
             .collect()
@@ -1345,7 +1570,10 @@ pub(crate) fn reset_job_for_retry(job: &mut Job) {
     job.log.push("Retry requested; starting a new attempt".into());
     job.saved.clear();
     job.fallback_saved.clear();
-    job.links.clear();
+    // A downloader's retry keeps what the resolver found, as other ways to get the track.
+    if job.extension.manifest.kind == Kind::Resolver {
+        job.links.clear();
+    }
     job.choices.clear();
     job.staging = None;
     job.progress = None;

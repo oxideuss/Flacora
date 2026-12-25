@@ -87,7 +87,7 @@ mod tests {
         for (destinations, expected) in [(vec!["deezer","tidal"], Some("deezer")), (vec!["qobuz"],None), (vec![],None)] {
             let mut app=crate::fixtures::app();
             app.settings.destination_services=destinations.into_iter().map(str::to_owned).collect();
-            app.url=rune::TextEdit::new("https://open.spotify.com/track/a"); app.enqueue();
+            app.url=crate::compat::TextEdit::new("https://open.spotify.com/track/a"); app.enqueue();
             let id=app.jobs[0].id; app.jobs[0].status=Status::Running; app.jobs[0].handle=Some(JobHandle::detached());
             app.job_event(id, JobEvent::Line(r#"@flacora {"event":"links","links":{"Tidal":"https://tidal.com/track/1","Deezer":"https://www.deezer.com/track/2"}}"#.into()));
             app.job_event(id,JobEvent::Exit(Ok(0)));
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn enqueue_blocks_active_duplicates_and_allows_completed_redownloads() {
         let mut app=crate::fixtures::app();
-        app.url=rune::TextEdit::new("https://tidal.com/track/1 https://tidal.com/browse/track/1?si=a");app.enqueue();assert_eq!(app.jobs.len(),1);
+        app.url=crate::compat::TextEdit::new("https://tidal.com/track/1 https://tidal.com/browse/track/1?si=a");app.enqueue();assert_eq!(app.jobs.len(),1);
         app.quick_queue_catalog_track("https://tidal.com/track/1".into(),"Track".into()); assert_eq!(app.jobs.len(),1);
         app.jobs[0].status=Status::Done;
         app.quick_queue_catalog_track("https://tidal.com/track/1".into(),"Track".into()); assert_eq!(app.jobs.len(),2);
@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn manual_batch_choice_overrides_the_saved_automation_policy() {
         let mut app=crate::fixtures::app();app.settings.destination_services=vec!["tidal".into()];
-        app.url=rune::TextEdit::new("https://open.spotify.com/track/a https://open.spotify.com/track/b");
+        app.url=crate::compat::TextEdit::new("https://open.spotify.com/track/a https://open.spotify.com/track/b");
         app.set_batch_service(None);app.enqueue();
         assert!(app.jobs.iter().all(|job|job.control.destinations.is_empty()));
     }
