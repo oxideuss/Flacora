@@ -9,9 +9,11 @@
 [![macOS](https://img.shields.io/badge/macOS-FFFFFF?labelColor=black&logo=apple&logoColor=white)](https://github.com/spotbye/Flacora/releases/latest)
 [![Linux](https://img.shields.io/badge/Linux-FCC624?labelColor=black&logo=linux&logoColor=white)](https://github.com/spotbye/Flacora/releases/latest)
 
-## Screenshot
+## Screenshots
 
-![Flacora](assets/screenshot.png)
+![ss1](assets/screenshot1.png)
+
+![ss2](assets/screenshot2.png)
 
 #### [Troubleshooting](docs/TROUBLESHOOTING.md)
 
